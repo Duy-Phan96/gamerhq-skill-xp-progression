@@ -142,3 +142,6 @@ compatible, so activating the candidate with the old Host is not approved.
 Fresh voice policy excludes deafened members; existing configs missing that
 option retain their old setting until explicit admin review. Presence-based
 observation only, no speech recording or audio surveillance.
+
+## Configuration review
+Additive progression.validate-config.v1 validates and normalizes a complete draft against required expectedRevision without writes, audit, or Discord effects. Existing update-config.v1 repeats validation and performs atomic compare-and-set. Host should use the existing management preview/confirm flow and independently verify cosmetic role suitability at preview and confirmation. No new configuration store.

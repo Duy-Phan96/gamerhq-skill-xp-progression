@@ -48,7 +48,7 @@ class StandaloneReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skill.manifest.runtime_api_version, "1")
         self.assertEqual(PROGRESSION_MANAGEMENT_APIS, (
             "progression.status.v1", "progression.get-config.v1",
-            "progression.update-config.v1", "progression.preview-level.v1",
+            "progression.update-config.v1", "progression.validate-config.v1", "progression.preview-level.v1",
             "progression.record-activity.v1", "progression.record-signal.v1",
             "progression.member-status.v1",
             "progression.leaderboard.v1", "progression.leaderboard-visibility.v1",

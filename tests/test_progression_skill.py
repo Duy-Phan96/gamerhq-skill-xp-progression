@@ -1244,6 +1244,26 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.skill.get_config(self.ctx, {}))["config"]["xpSources"]["voice"]["excludeDeafened"])
         self.assertEqual(self.storage.data["config.v1"], legacy)
 
+    async def test_config_preview_normalizes_without_writes_and_rejects_stale(self):
+        await self.skill.enable(self.ctx)
+        before = deepcopy(self.storage.data)
+        config = deepcopy(DEFAULT_CONFIG)
+        config["xpSources"]["voice"]["xp"] = "6"
+        result = await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 1})
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["config"]["xpSources"]["voice"]["xp"], 6)
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(self.storage.data, before)
+        self.assertEqual(self.audit.calls, [])
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 2})
+        with self.assertRaises(ValueError):
+            await self.skill.preview_config(self.ctx, {"config": config})
+        config["xpSources"]["voice"]["xp"] = 0
+        with self.assertRaises(ValueError):
+            await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 1})
+        self.assertEqual(self.storage.data, before)
+
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)
         config = deepcopy(DEFAULT_CONFIG)

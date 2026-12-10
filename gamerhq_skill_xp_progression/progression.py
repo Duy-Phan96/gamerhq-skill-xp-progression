@@ -40,6 +40,7 @@ MEMBER_KEY_PREFIX = "member.v1:"
 STATUS_API = "progression.status.v1"
 GET_CONFIG_API = "progression.get-config.v1"
 UPDATE_CONFIG_API = "progression.update-config.v1"
+VALIDATE_CONFIG_API = "progression.validate-config.v1"
 PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
@@ -51,6 +52,7 @@ PROGRESSION_MANAGEMENT_APIS = (
     STATUS_API,
     GET_CONFIG_API,
     UPDATE_CONFIG_API,
+    VALIDATE_CONFIG_API,
     PREVIEW_LEVEL_API,
     RECORD_ACTIVITY_API,
     RECORD_SIGNAL_API,
@@ -575,6 +577,7 @@ class ProgressionSkill:
         ctx.management.expose(STATUS_API, self.status)
         ctx.management.expose(GET_CONFIG_API, self.get_config)
         ctx.management.expose(UPDATE_CONFIG_API, self.update_config)
+        ctx.management.expose(VALIDATE_CONFIG_API, self.preview_config)
         ctx.management.expose(PREVIEW_LEVEL_API, self.preview_level)
         ctx.management.expose(RECORD_ACTIVITY_API, self.record_activity)
         ctx.management.expose(RECORD_SIGNAL_API, self.record_signal)
@@ -620,10 +623,10 @@ class ProgressionSkill:
     async def get_config(self, ctx, payload) -> Mapping[str, Any]:
         return {"config": await self._config(ctx)}
 
-    async def update_config(self, ctx, payload) -> Mapping[str, Any]:
-        if "config" not in payload:
+    @staticmethod
+    def _review_config(raw_config, payload):
+        if "config" not in payload or not isinstance(payload["config"], Mapping):
             raise ValueError("config is required")
-        raw_config = await ctx.storage.get(CONFIG_KEY)
         current = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
         expected = payload.get("expectedRevision")
         if expected is not None and int(expected) != int(current["revision"]):
@@ -631,6 +634,18 @@ class ProgressionSkill:
                 "Progression configuration changed. Reopen configuration and review again."
             )
         config = validate_config(payload["config"])
+        return current, config
+
+    async def preview_config(self, ctx, payload) -> Mapping[str, Any]:
+        if "expectedRevision" not in payload:
+            raise ValueError("expectedRevision is required for review")
+        current, config = self._review_config(await ctx.storage.get(CONFIG_KEY), payload)
+        config["revision"] = current["revision"]
+        return {"config": config, "revision": current["revision"], "valid": True}
+
+    async def update_config(self, ctx, payload) -> Mapping[str, Any]:
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        current, config = self._review_config(raw_config, payload)
         config["revision"] = int(current["revision"]) + 1
         if not await ctx.storage.compare_and_set(CONFIG_KEY, raw_config, config):
             raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
