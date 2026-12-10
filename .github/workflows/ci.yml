@@ -27,3 +27,45 @@ jobs:
         run: python -m pip check
       - name: Test
         run: python -m pytest -q
+
+  host-pairing:
+    # Offline compatibility check, not a deployment or a release job.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check candidate diff and build installed wheel
+        run: |
+          git diff --check 3824e8ebfc14afecaf509540d2a942a4380fe6a3...HEAD
+          python -m pip install --upgrade pip build pytest
+          python -m pip install --require-hashes -r requirements-sdk.txt
+          python -m build --wheel
+          sha256sum dist/*.whl
+          python -m pip install --no-deps dist/*.whl
+      - uses: actions/checkout@v4
+        with:
+          repository: Duy-Phan96/GamerHQ
+          ref: c1541039b7ee35a5ab1e4160b4bf1e195ad62ae0
+          path: compatibility-host
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact public Host and install pinned Host dependencies
+        working-directory: compatibility-host
+        run: |
+          test "$(git rev-parse HEAD)" = "c1541039b7ee35a5ab1e4160b4bf1e195ad62ae0"
+          git diff --check 37e0e733c53a6dd3738e498cfe0ed2217e5721ce...HEAD
+          python -m pip install -r requirements.lock
+          python -m pip check
+      - name: Qualify installed candidate through existing Host Runtime
+        working-directory: compatibility-host
+        run: |
+          cp ../compatibility/check_host_pairing.py tests/test_progression_candidate_pairing.py
+          python -m pytest -q tests/test_progression_candidate_pairing.py tests/test_progression_activity.py tests/test_progression_voice_windows.py tests/test_progression_member_ui.py tests/test_progression_admin.py tests/test_progression_event_completion.py tests/test_progression_event_awards.py tests/test_progression_audit.py tests/test_skill_atomic_storage.py tests/test_skill_discord_host.py

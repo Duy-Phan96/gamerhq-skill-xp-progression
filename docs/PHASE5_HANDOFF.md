@@ -148,3 +148,6 @@ Additive progression.validate-config.v1 validates and normalizes a complete draf
 
 ## Official event participation
 The existing communityEvent source now also advances the existing completed-event participation metric; it replaces ordinary participation XP for a verified official occurrence, never stacks both base sources. Existing First Mate and Event Regular achievement bonus rules remain separate. Use the same participation dedupe key regardless of classification. No automatic producer or retroactive backfill; Phase 4 owns trusted attendance, historical host and official classification.
+
+## Exact candidate pairing
+CI adds a token-free installed-wheel compatibility job on Python 3.12 against immutable public Host commit c1541039b7ee35a5ab1e4160b4bf1e195ad62ae0. It checks both Git diffs, loads the candidate wheel through the existing external package loader and real Host Runtime/SQLite storage, and exercises two tenants, actor privacy, configuration preview, opt-in/out, and replay across Runtime restart. Existing Host progression/atomic/Discord adapter tests are also run; no published lock is changed and no Discord gateway or live credentials are used. This is branch-to-branch qualification only, not the future integrated successor release gate.
