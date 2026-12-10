@@ -54,14 +54,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Duy-Phan96/GamerHQ
-          ref: c1541039b7ee35a5ab1e4160b4bf1e195ad62ae0
+          ref: ffa1ce458f29901f77095a423978b7cd156003e8
           path: compatibility-host
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact public Host and install pinned Host dependencies
         working-directory: compatibility-host
         run: |
-          test "$(git rev-parse HEAD)" = "c1541039b7ee35a5ab1e4160b4bf1e195ad62ae0"
+          test "$(git rev-parse HEAD)" = "ffa1ce458f29901f77095a423978b7cd156003e8"
           git diff --check 37e0e733c53a6dd3738e498cfe0ed2217e5721ce...HEAD
           python -m pip install -r requirements.lock
           python -m pip check
