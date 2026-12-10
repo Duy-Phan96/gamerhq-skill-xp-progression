@@ -9,6 +9,7 @@
 - Separate observed activity metrics from fully credited repeatable-achievement metrics.
 - Persist local rewards and role-grant intent before external effects; bounded recovery does not claim ownership of already-present roles.
 - Trusted Host observation only; no actor-supplied activity or signal writes.
+- Add optional, disabled-by-default all-time leaderboard and member-owned opt-in, current-human verification, bounded read-only ranking and private actor-bound status.
 
 ## 0.2.0 - 2026-10-12
 

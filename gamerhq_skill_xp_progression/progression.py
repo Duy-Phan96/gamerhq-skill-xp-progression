@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from skill_runtime.contracts.capabilities import SkillCapability
 from skill_runtime.contracts.lifecycle import SkillHealth
+from skill_runtime.contracts.errors import ResourceNotFoundError
 from skill_runtime.contracts.management import ManagementApiContract, ManagementConflictError
 from skill_runtime.contracts.management_ui import ManagementDocumentBinding, ManagementField, ManagementSection, ManagementUiSchema
 from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
@@ -30,6 +31,8 @@ MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
 ROLE_CLAIM_SECONDS = 120
 MAX_EFFECT_CAS_ATTEMPTS = 8
+MAX_LEADERBOARD_SCAN = 5000
+MAX_LEADERBOARD_MEMBER_LOOKUPS = 100
 
 CONFIG_KEY = "config.v1"
 MEMBER_KEY_PREFIX = "member.v1:"
@@ -41,6 +44,8 @@ PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
+LEADERBOARD_API = "progression.leaderboard.v1"
+LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
 PROGRESSION_MANAGEMENT_APIS = (
     STATUS_API,
@@ -50,6 +55,8 @@ PROGRESSION_MANAGEMENT_APIS = (
     RECORD_ACTIVITY_API,
     RECORD_SIGNAL_API,
     MEMBER_STATUS_API,
+    LEADERBOARD_API,
+    LEADERBOARD_VISIBILITY_API,
 )
 
 PROGRESSION_CAPABILITIES = (
@@ -128,6 +135,14 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
             description="Level, XP and achievement-triggered reward bundles.",
             fields=(
                 ManagementField("rewards", "Rewards", "collection", "rewards"),
+            ),
+        ),
+        ManagementSection(
+            id="leaderboard",
+            title="Leaderboard",
+            description="Optional all-time ranking of members who explicitly opt in.",
+            fields=(
+                ManagementField("leaderboardEnabled", "Enable member leaderboard", "boolean", "leaderboard.enabled"),
             ),
         ),
         ManagementSection(
@@ -267,6 +282,7 @@ DEFAULT_CONFIG = {
         },
     ],
     "rewards": [],
+    "leaderboard": {"enabled": False},
     "announcements": {
         "enabled": False,
         "channelId": None,
@@ -509,6 +525,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         rewards.append(item)
     config["rewards"] = rewards
 
+    leaderboard = config.get("leaderboard", {})
+    if not isinstance(leaderboard, Mapping) or type(leaderboard.get("enabled", False)) is not bool:
+        raise ValueError("Leaderboard enabled must be a boolean")
+    config["leaderboard"] = {"enabled": leaderboard.get("enabled", False)}
+
     announcements = dict(config.get("announcements") or {})
     announcements["enabled"] = bool(announcements.get("enabled", False))
     channel_id = announcements.get("channelId")
@@ -553,6 +574,8 @@ class ProgressionSkill:
         ctx.management.expose(RECORD_ACTIVITY_API, self.record_activity)
         ctx.management.expose(RECORD_SIGNAL_API, self.record_signal)
         ctx.management.expose(MEMBER_STATUS_API, self.member_status)
+        ctx.management.expose(LEADERBOARD_API, self.leaderboard)
+        ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
 
     async def enable(self, ctx) -> None:
         if await ctx.storage.get(CONFIG_KEY) is None:
@@ -623,6 +646,7 @@ class ProgressionSkill:
             "metrics": dict(state.get("metrics") or {}),
             "rewardMetrics": dict(state.get("rewardMetrics", state.get("metrics") or {})),
             "pendingRewards": deepcopy(state.get("pendingRewards") or {}),
+            "leaderboardVisible": state.get("leaderboardVisible") is True,
             "lastActivity": dict(state.get("lastActivity") or {}),
             "achievements": list(state.get("achievements") or []),
             "achievementCounts": dict(state.get("achievementCounts") or {}),
@@ -634,8 +658,22 @@ class ProgressionSkill:
             "ownedRoleGrants": list(state.get("ownedRoleGrants") or []),
         }
 
+    @staticmethod
+    async def _current_actor(ctx):
+        actor = getattr(ctx, "actor_id", None)
+        if actor is None:
+            raise PermissionError("Use progression as a current server member.")
+        actor = _discord_id(actor, "actorId")
+        member = await ctx.discord.get_member(member_id=actor)
+        if member.id != actor or member.is_bot is not False:
+            raise PermissionError("Use progression as a current server member.")
+        return actor
+
     async def member_status(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _discord_id(payload.get("memberId"), "memberId")
+        actor = getattr(ctx, "actor_id", None)
+        member_id = _discord_id(payload.get("memberId", actor), "memberId")
+        if actor is not None and member_id != await self._current_actor(ctx):
+            raise PermissionError("Only your own progression status is available.")
         state = await self._member_state(ctx, member_id)
         config = await self._config(ctx)
         level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
@@ -654,7 +692,91 @@ class ProgressionSkill:
             "claimedRewards": tuple(state["claimedRewards"]),
             "ownedRoleGrants": tuple(state["ownedRoleGrants"]),
             "pendingRewardIds": tuple(sorted(state["pendingRewards"])),
+            "leaderboardEnabled": config["leaderboard"]["enabled"],
+            "leaderboardVisible": state["leaderboardVisible"],
         }
+
+    async def leaderboard_visibility(self, ctx, payload):
+        actor = await self._current_actor(ctx)
+        if "memberId" in payload and _discord_id(payload["memberId"], "memberId") != actor:
+            raise PermissionError("Only your own leaderboard visibility can be changed.")
+        visible = payload.get("visible")
+        if type(visible) is not bool:
+            raise ValueError("Choose whether to appear on the leaderboard.")
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        if visible and not config["leaderboard"]["enabled"]:
+            raise ValueError("The server leaderboard is disabled.")
+        key = MEMBER_KEY_PREFIX + str(actor)
+        raw = await ctx.storage.get(key)
+        state = self._normalize_member_state(raw)
+        if state["leaderboardVisible"] == visible:
+            return {"visible": visible, "enabled": config["leaderboard"]["enabled"]}
+        state["leaderboardVisible"] = visible
+        if not await ctx.storage.transact(checks={key: raw, CONFIG_KEY: raw_config}, writes={key: state}):
+            raise ManagementConflictError("Progression changed. Reopen your profile and try again.")
+        return {"visible": visible, "enabled": config["leaderboard"]["enabled"]}
+
+    async def leaderboard(self, ctx, payload):
+        await self._current_actor(ctx)
+        config = await self._config(ctx)
+        if not config["leaderboard"]["enabled"]:
+            return {"enabled": False, "entries": ()}
+        limit = payload.get("limit", 10)
+        if type(limit) is not int or not 1 <= limit <= 25:
+            raise ValueError("Leaderboard size must be 1-25.")
+        candidates = []
+        cursor = ""
+        scanned = 0
+        while True:
+            keys = await ctx.storage.list_keys(prefix=MEMBER_KEY_PREFIX, after=cursor, limit=100)
+            if not keys:
+                break
+            scanned += len(keys)
+            if scanned > MAX_LEADERBOARD_SCAN:
+                raise ValueError("Leaderboard is too large for the current read-only projection.")
+            for key in keys:
+                try:
+                    member_id = _discord_id(key.removeprefix(MEMBER_KEY_PREFIX), "memberId")
+                except ValueError:
+                    continue
+                raw = await ctx.storage.get(key)
+                if isinstance(raw, Mapping) and raw.get("leaderboardVisible") is True:
+                    xp = int(raw.get("totalXp", 0))
+                    if xp > 0:
+                        candidates.append((xp, member_id))
+            cursor = keys[-1]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        entries = []
+        previous_xp, rank = None, 0
+        for position, (xp, member_id) in enumerate(candidates):
+            if position >= MAX_LEADERBOARD_MEMBER_LOOKUPS:
+                raise ValueError("Leaderboard member verification is incomplete. Try again later.")
+            try:
+                member = await ctx.discord.get_member(member_id=member_id)
+            except ResourceNotFoundError:
+                continue
+            if member.id != member_id or member.is_bot is not False:
+                continue
+            # Recheck privacy and XP before publishing a candidate. Never
+            # publish a stale opt-in or silently return an inconsistent rank.
+            current = await self._member_state(ctx, member_id)
+            if not current["leaderboardVisible"]:
+                continue
+            if current["totalXp"] != xp:
+                raise ManagementConflictError("Leaderboard changed. Refresh it.")
+            if xp != previous_xp:
+                rank = len(entries) + 1
+                previous_xp = xp
+            entries.append({"rank": rank, "memberId": str(member_id),
+                "displayName": str(member.display_name)[:100], "totalXp": xp,
+                "level": level_for_xp(xp, config["levelCurve"])[0]})
+            if len(entries) >= limit:
+                break
+        current = await self._config(ctx)
+        if current["revision"] != config["revision"] or not current["leaderboard"]["enabled"]:
+            raise ManagementConflictError("Leaderboard settings changed. Refresh it.")
+        return {"enabled": True, "entries": tuple(entries)}
 
     @staticmethod
     def _trusted_observation(ctx):

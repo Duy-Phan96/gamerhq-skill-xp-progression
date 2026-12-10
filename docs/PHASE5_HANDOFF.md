@@ -110,3 +110,22 @@ never downgrade a live database in place or replay events from an old adapter.
 Exact Host pairing, native event evidence, member leaderboard and admin UX
 remain separate gates. Retention and storage growth of permanent receipts/day
 rows must be reviewed before broad rollout; no speculative deletion policy.
+
+## Member progression and optional leaderboard
+
+Existing member-status remains available to trusted actorless Host reads.
+Actor-bound calls can only read the current actor's own status; verify current
+non-bot member through the public DiscordPort. Additive public contracts:
+progression.leaderboard.v1 (limit 1–25, actor required) and
+progression.leaderboard-visibility.v1 (visible bool, actor required).
+Global leaderboard is disabled by default, individual member visibility false
+until explicit opt-in. Disabling global display never deletes existing XP and
+members may opt out while disabled. No public activity history, source metrics,
+reward intent or IDs in user-facing messages. Skill returns only rank, member
+ID (decimal string), display name, level, total XP for opted-in current humans.
+Ties share competition rank; bounded all-time scan (5,000 stored members and
+100 candidate membership checks), fail rather than publish an incomplete list.
+Read-only projection from existing storage; no new leaderboard DB, scheduled
+board, public message or automatic role. Host UI should use existing /profile
+and a private member-owned Progression view. Web generic member routes remain
+out of scope. Larger guilds may require a separately reviewed indexed projection.

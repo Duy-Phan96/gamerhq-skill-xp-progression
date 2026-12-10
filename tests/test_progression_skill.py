@@ -5,6 +5,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from skill_runtime.contracts.management import ManagementConflictError
+from skill_runtime.contracts.errors import ResourceNotFoundError
 from gamerhq_skill_xp_progression.progression import (
     DEFAULT_CONFIG,
     ProgressionSkill,
@@ -59,7 +60,7 @@ class FakeDiscord:
         self.roles = set()
 
     async def get_member(self, *, member_id):
-        return SimpleNamespace(id=member_id, display_name="Player One")
+        return SimpleNamespace(id=member_id, display_name="Player One", is_bot=False)
 
     async def grant_role(self, *, member_id, role_id):
         if role_id in self.roles:
@@ -96,7 +97,7 @@ class ProgressionManagementSchemaTests(unittest.TestCase):
         self.assertEqual(schema.document.expected_revision_key, "expectedRevision")
         self.assertEqual(
             tuple(section.id for section in schema.sections),
-            ("xp-sources", "level-curve", "achievements", "rewards", "announcements"),
+            ("xp-sources", "level-curve", "achievements", "rewards", "leaderboard", "announcements"),
         )
 
     def test_schema_uses_host_neutral_field_types(self):
@@ -1151,6 +1152,59 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
             await self.skill.record_signal(actor_ctx, {"memberId": 7, "provider": "discord",
                 "signal": "server_boosted", "dedupeKey": "forged"})
         self.assertEqual(self.storage.data, {})
+
+    async def test_leaderboard_disabled_by_default_and_visibility_is_actor_bound(self):
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+        self.assertEqual(await self.skill.leaderboard(actor, {}), {"enabled": False, "entries": ()})
+        with self.assertRaises(ValueError):
+            await self.skill.leaderboard_visibility(actor, {"visible": True})
+        with self.assertRaises(PermissionError):
+            await self.skill.leaderboard_visibility(actor, {"memberId": 8, "visible": False})
+        with self.assertRaises(PermissionError):
+            await self.skill.leaderboard(self.ctx, {})
+        with self.assertRaises(PermissionError):
+            await self.skill.member_status(actor, {"memberId": 8})
+        self.assertEqual(self.storage.data, {})
+
+    async def test_leaderboard_only_opted_in_current_humans_and_stable_ties(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["leaderboard"]["enabled"] = True
+        await self.skill.update_config(self.ctx, {"config": config})
+        for member, xp, visible in ((7, 100, True), (8, 100, True), (9, 999, False),
+                (10, 800, True), (11, 700, True), (12, 50, True), (13, 0, True)):
+            await self.storage.set(f"member.v1:{member}", {"totalXp": xp, "leaderboardVisible": visible,
+                "metrics": {"voiceMinutes": 999}, "badges": ["private-fixture"]})
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+
+        async def member_info(*, member_id):
+            if member_id == 10:
+                raise ResourceNotFoundError("departed")
+            return SimpleNamespace(id=member_id, display_name=f"Player {member_id}", is_bot=member_id == 11)
+
+        before = deepcopy(self.storage.data)
+        with patch.object(self.discord, "get_member", side_effect=member_info):
+            result = await self.skill.leaderboard(actor, {"limit": 10})
+            self.assertEqual([(x["memberId"], x["rank"], x["totalXp"]) for x in result["entries"]],
+                             [("7", 1, 100), ("8", 1, 100), ("12", 3, 50)])
+            self.assertEqual(set(result["entries"][0]), {"memberId", "displayName", "rank", "level", "totalXp"})
+            self.assertEqual(self.storage.data, before)
+            await self.skill.leaderboard_visibility(actor, {"visible": False})
+            self.assertEqual((await self.skill.member_status(actor, {}))["leaderboardVisible"], False)
+            self.assertNotIn("7", [x["memberId"] for x in (await self.skill.leaderboard(actor, {}))["entries"]])
+            await self.skill.leaderboard_visibility(actor, {"visible": True})
+            self.assertTrue((await self.skill.member_status(actor, {}))["leaderboardVisible"])
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        self.assertEqual(self.storage.data["member.v1:7"]["metrics"], {"voiceMinutes": 999})
+
+    async def test_disabled_leaderboard_allows_opt_out_and_never_awards(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        await self.skill.update_config(self.ctx, {"config": config})
+        await self.storage.set("member.v1:7", {"totalXp": 25, "leaderboardVisible": True})
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+        result = await self.skill.leaderboard_visibility(actor, {"visible": False})
+        self.assertEqual(result, {"visible": False, "enabled": False})
+        self.assertEqual((await self.skill.member_status(actor, {}))["totalXp"], 25)
+        self.assertEqual(self.discord.sent, [])
 
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)
