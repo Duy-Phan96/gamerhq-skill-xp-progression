@@ -1045,7 +1045,7 @@ class ProgressionSkill:
                 state["lastActivity"]["chat"] = occurred_at
 
         metric = {"voice": "voiceMinutes", "lfgParticipation": "lfgParticipations",
-                  "eventHost": "eventsHosted"}.get(source_id)
+                  "communityEvent": "lfgParticipations", "eventHost": "eventsHosted"}.get(source_id)
         if metric:
             multiplier = int(source.get("windowMinutes", 10)) if source_id == "voice" else 1
             state["metrics"][metric] = int(state["metrics"].get(metric, 0)) + multiplier * units

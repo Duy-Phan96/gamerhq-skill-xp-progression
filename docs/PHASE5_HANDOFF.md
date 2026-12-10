@@ -145,3 +145,6 @@ observation only, no speech recording or audio surveillance.
 
 ## Configuration review
 Additive progression.validate-config.v1 validates and normalizes a complete draft against required expectedRevision without writes, audit, or Discord effects. Existing update-config.v1 repeats validation and performs atomic compare-and-set. Host should use the existing management preview/confirm flow and independently verify cosmetic role suitability at preview and confirmation. No new configuration store.
+
+## Official event participation
+The existing communityEvent source now also advances the existing completed-event participation metric; it replaces ordinary participation XP for a verified official occurrence, never stacks both base sources. Existing First Mate and Event Regular achievement bonus rules remain separate. Use the same participation dedupe key regardless of classification. No automatic producer or retroactive backfill; Phase 4 owns trusted attendance, historical host and official classification.

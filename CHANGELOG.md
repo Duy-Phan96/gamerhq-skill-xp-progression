@@ -10,6 +10,7 @@
 - Persist local rewards and role-grant intent before external effects; bounded recovery does not claim ownership of already-present roles.
 - Trusted Host observation only; no actor-supplied activity or signal writes.
 - Add optional, disabled-by-default all-time leaderboard and member-owned opt-in, current-human verification, bounded read-only ranking and private actor-bound status.
+- Add read-only revision-bound configuration preview, trusted voice interval overlap protection, and official community-event participation milestone counting.
 
 ## 0.2.0 - 2026-10-12
 

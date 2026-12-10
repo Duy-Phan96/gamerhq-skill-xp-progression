@@ -46,6 +46,7 @@ GamerHQ Skill Storage is already scoped by guild ID and Skill ID. Because the Sk
 - `progression.status.v1`
 - `progression.get-config.v1`
 - `progression.update-config.v1`
+- `progression.validate-config.v1`
 - `progression.preview-level.v1`
 - `progression.record-activity.v1`
 - `progression.record-signal.v1`

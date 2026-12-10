@@ -1264,6 +1264,20 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
             await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 1})
         self.assertEqual(self.storage.data, before)
 
+    async def test_official_event_counts_once_for_participation_milestones(self):
+        await self.skill.enable(self.ctx)
+        payload = {"memberId": 7, "source": "communityEvent", "occurredAt": 1790000000,
+                   "dedupeKey": "event:fixture:1789990000:participant:7"}
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["awardedXp"], 50)
+        self.assertEqual(result["unlockedAchievements"][0]["id"], "first-mate")
+        replay = await self.skill.record_activity(self.ctx, {**payload, "source": "lfgParticipation"})
+        self.assertEqual(replay["reason"], "duplicate")
+        status = await self.skill.member_status(self.ctx, {"memberId": 7})
+        self.assertEqual(status["metrics"]["lfgParticipations"], 1)
+        self.assertEqual(status["totalXp"], 100)  # 50 base + first-mate achievement
+        self.assertEqual(status["sourceXp"]["communityEvent"], 50)
+
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)
         config = deepcopy(DEFAULT_CONFIG)
