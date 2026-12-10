@@ -4,7 +4,8 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.3.0` (unreleased Phase 5 candidate)  
+**Version:** `0.3.0` (unreleased Phase 5 candidate)
+
 **Runtime API:** `1`
 
 ## Purpose
