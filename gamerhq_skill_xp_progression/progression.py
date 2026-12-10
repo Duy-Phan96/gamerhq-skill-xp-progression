@@ -89,6 +89,7 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
                 ManagementField("voiceXp", "Voice XP per window", "integer", "xpSources.voice.xp", minimum=1),
                 ManagementField("voiceWindowMinutes", "Voice window minutes", "integer", "xpSources.voice.windowMinutes", minimum=1),
                 ManagementField("voiceDailyCap", "Voice daily XP cap", "integer", "xpSources.voice.dailyCap", minimum=1),
+                ManagementField("voiceExcludeDeafened", "Exclude deafened voice members", "boolean", "xpSources.voice.excludeDeafened"),
                 ManagementField("chatEnabled", "Chat XP", "boolean", "xpSources.chat.enabled"),
                 ManagementField("chatXp", "Chat XP per activity window", "integer", "xpSources.chat.xp", minimum=1),
                 ManagementField("chatCooldownMinutes", "Chat cooldown minutes", "integer", "xpSources.chat.cooldownMinutes", minimum=1),
@@ -178,6 +179,7 @@ DEFAULT_CONFIG = {
             "dailyCap": 180,
             "requiresOtherHuman": True,
             "excludeAfk": True,
+            "excludeDeafened": True,
         },
         "chat": {
             "enabled": True,
@@ -391,6 +393,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 item["requiresOtherHuman"] = bool(item["requiresOtherHuman"])
             if "excludeAfk" in item:
                 item["excludeAfk"] = bool(item["excludeAfk"])
+            if type(item.get("excludeDeafened", False)) is not bool:
+                raise ValueError("Voice excludeDeafened must be a boolean")
+            item["excludeDeafened"] = item.get("excludeDeafened", False)
         sources[key] = item
     config["xpSources"] = sources
 
@@ -647,6 +652,7 @@ class ProgressionSkill:
             "rewardMetrics": dict(state.get("rewardMetrics", state.get("metrics") or {})),
             "pendingRewards": deepcopy(state.get("pendingRewards") or {}),
             "leaderboardVisible": state.get("leaderboardVisible") is True,
+            "voiceWindowEnd": int(state.get("voiceWindowEnd", 0)),
             "lastActivity": dict(state.get("lastActivity") or {}),
             "achievements": list(state.get("achievements") or []),
             "achievementCounts": dict(state.get("achievementCounts") or {}),
@@ -687,6 +693,9 @@ class ProgressionSkill:
             "metrics": state["metrics"],
             "achievements": tuple(state["achievements"]),
             "achievementCounts": dict(state["achievementCounts"]),
+            "achievementDetails": tuple({"id": item["id"], "name": item["name"],
+                "emoji": item.get("emoji", ""), "occurrences": max(1, int(state["achievementCounts"].get(item["id"], 0)))}
+                for item in config["achievements"] if item["id"] in state["achievements"]),
             "badges": tuple(state["badges"]),
             "titles": tuple(state["titles"]),
             "claimedRewards": tuple(state["claimedRewards"]),
@@ -963,6 +972,21 @@ class ProgressionSkill:
                 "announcementSent": False,
             }
         receipt = (receipt_key, {"source": source_id, "occurredAt": occurred_at}) if receipt_key else None
+        if "windowStartAt" in payload or "windowEndAt" in payload:
+            start, end = payload.get("windowStartAt"), payload.get("windowEndAt")
+            if (source_id != "voice" or units != 1 or receipt is None
+                    or type(start) is not int or type(end) is not int
+                    or start <= 0 or start % 60 or end % 60
+                    or end != occurred_at or end - start != int(source.get("windowMinutes", 10)) * 60
+                    or end > int(datetime.now(timezone.utc).timestamp()) + 60):
+                raise ValueError("Invalid trusted voice observation window.")
+            if start < state["voiceWindowEnd"]:
+                level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
+                return {"memberId": member_id, "source": source_id, "reason": "overlap",
+                    "awardedXp": 0, "totalXp": state["totalXp"], "level": level,
+                    "currentLevelXp": current, "xpToNextLevel": needed, "unlockedAchievements": (),
+                    "rewardEvents": (), "announcementSent": False}
+            state["voiceWindowEnd"] = end
         if source_id == "chat":
             cooldown_seconds = int(source.get("cooldownMinutes", 0)) * 60
             last_chat = int(state["lastActivity"].get("chat", 0))

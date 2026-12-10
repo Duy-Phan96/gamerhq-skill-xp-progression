@@ -1206,6 +1206,44 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.skill.member_status(actor, {}))["totalXp"], 25)
         self.assertEqual(self.discord.sent, [])
 
+    async def test_voice_interval_blocks_overlaps_even_with_different_keys_after_restart(self):
+        await self.skill.enable(self.ctx)
+        start = 1780000020
+        self.assertEqual(start % 60, 0)
+        payload = {"memberId": 7, "source": "voice", "units": 1, "windowStartAt": start,
+                   "windowEndAt": start + 600, "occurredAt": start + 600, "dedupeKey": "first-window"}
+        self.assertEqual((await self.skill.record_activity(self.ctx, payload))["awardedXp"], 5)
+        restarted = ProgressionSkill()
+        overlap = {**payload, "windowStartAt": start + 60, "windowEndAt": start + 660,
+                   "occurredAt": start + 660, "dedupeKey": "overlap"}
+        self.assertEqual((await restarted.record_activity(self.ctx, overlap))["reason"], "overlap")
+        self.assertEqual((await restarted.record_activity(self.ctx, payload))["reason"], "duplicate")
+        adjacent = {**payload, "windowStartAt": start + 600, "windowEndAt": start + 1200,
+                    "occurredAt": start + 1200, "dedupeKey": "adjacent"}
+        self.assertEqual((await restarted.record_activity(self.ctx, adjacent))["awardedXp"], 5)
+        self.assertEqual((await restarted.member_status(self.ctx, {"memberId": 7}))["metrics"]["voiceMinutes"], 20)
+
+    async def test_voice_interval_validation_does_not_write_on_invalid_payload(self):
+        await self.skill.enable(self.ctx)
+        start = 1780000020
+        payload = {"memberId": 7, "source": "voice", "units": 1, "windowStartAt": start,
+                   "windowEndAt": start + 600, "occurredAt": start + 600, "dedupeKey": "window"}
+        before = deepcopy(self.storage.data)
+        for override in ({"units": 2}, {"windowEndAt": start + 300},
+                {"windowStartAt": start + 1}, {"dedupeKey": ""}, {"source": "chat"},
+                {"occurredAt": start + 660}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                await self.skill.record_activity(self.ctx, {**payload, **override})
+        self.assertEqual(self.storage.data, before)
+
+    async def test_deafened_policy_fresh_default_and_legacy_compatibility(self):
+        self.assertTrue(DEFAULT_CONFIG["xpSources"]["voice"]["excludeDeafened"])
+        legacy = deepcopy(DEFAULT_CONFIG)
+        legacy["xpSources"]["voice"].pop("excludeDeafened")
+        await self.storage.set("config.v1", legacy)
+        self.assertFalse((await self.skill.get_config(self.ctx, {}))["config"]["xpSources"]["voice"]["excludeDeafened"])
+        self.assertEqual(self.storage.data["config.v1"], legacy)
+
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)
         config = deepcopy(DEFAULT_CONFIG)

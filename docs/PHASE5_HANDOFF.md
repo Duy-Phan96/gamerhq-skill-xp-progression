@@ -129,3 +129,16 @@ Read-only projection from existing storage; no new leaderboard DB, scheduled
 board, public message or automatic role. Host UI should use existing /profile
 and a private member-owned Progression view. Web generic member routes remain
 out of scope. Larger guilds may require a separately reviewed indexed projection.
+
+## Voice interval contract
+The existing progression.record-activity.v1 accepts additive windowStartAt and
+windowEndAt (UTC minute-aligned seconds, half-open interval) for source voice,
+one unit, required stable dedupeKey, occurredAt equal to windowEndAt, exact
+configured duration. The member high-water mark prevents overlap across restart
+or changed dedupe keys; atomic receipt remains authoritative for identical
+retries. Invalid intervals write nothing; capped intervals still advance
+observation high-water. Legacy requests without interval fields remain
+compatible, so activating the candidate with the old Host is not approved.
+Fresh voice policy excludes deafened members; existing configs missing that
+option retain their old setting until explicit admin review. Presence-based
+observation only, no speech recording or audio surveillance.
