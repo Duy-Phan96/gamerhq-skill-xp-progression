@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.2.0`  
+**Version:** `0.3.0` (unreleased Phase 5 candidate)  
 **Runtime API:** `1`
 
 ## Purpose
@@ -23,7 +23,8 @@ This repository contains the standalone Progression implementation originally ma
 - Safe role ownership semantics for pre-existing Discord roles.
 - Configurable level-up, achievement and reward announcements.
 - Declarative Management UI Schema for generic GamerHQ management surfaces.
-- Bounded activity deduplication through `dedupeKey`.
+- Atomic activity/signal receipt and member-state writes through `dedupeKey`; legacy receipt history is preserved.
+- Durable per-day cap accounting and bounded post-commit role-grant recovery.
 
 ## Architecture boundary
 
@@ -53,6 +54,7 @@ GamerHQ Skill Storage is already scoped by guild ID and Skill ID. Because the Sk
 ## Capabilities
 
 - `storage.skill`
+- `storage.atomic`
 - `audit.write`
 - `discord.messages.send`
 - `discord.channels.read`
@@ -69,7 +71,7 @@ Typical local flow:
 
 ```bash
 python -m pip install -U pip
-# Install a released or reviewed immutable GamerHQ Skill SDK compatible with >=0.1,<0.2.
+# Install a released or reviewed immutable GamerHQ Skill SDK compatible with >=0.3,<0.4.
 python -m pip install -e .
 python -m pytest -q
 ```
@@ -88,7 +90,7 @@ This repository owns and releases the Progression Skill independently. GamerHQ H
 
 ## Release status
 
-Version `0.2.0` is the current standalone Progression release candidate. It remains compatible with Runtime API `1` and SDK `>=0.1,<0.2`. The published `v0.1.0` baseline remains immutable and independent of any GamerHQ Host deployment.
+Version `0.3.0` is an unpublished Phase 5 development candidate using the released SDK 0.3.2 and existing atomic storage capability. Published `v0.2.0` and `v0.1.0` remain immutable. No Host upgrade or additional capability grant is implied. See [Phase 5 handoff](docs/PHASE5_HANDOFF.md).
 
 ## Releasing
 

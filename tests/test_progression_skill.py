@@ -18,13 +18,29 @@ class FakeStorage:
         self.data = {}
 
     async def get(self, key):
-        return self.data.get(key)
+        return deepcopy(self.data.get(key))
 
     async def set(self, key, value):
-        self.data[key] = value
+        self.data[key] = deepcopy(value)
 
     async def delete(self, key):
         self.data.pop(key, None)
+
+    async def transact(self, *, checks, writes):
+        if any(self.data.get(key) != value for key, value in checks.items()):
+            return False
+        for key, value in writes.items():
+            if value is None:
+                self.data.pop(key, None)
+            else:
+                self.data[key] = deepcopy(value)
+        return True
+
+    async def compare_and_set(self, key, expected, value):
+        return await self.transact(checks={key: expected}, writes={key: value})
+
+    async def list_keys(self, *, prefix, after="", limit=100):
+        return tuple(sorted(key for key in self.data if key.startswith(prefix) and key > after)[:limit])
 
 
 class FakeAudit:

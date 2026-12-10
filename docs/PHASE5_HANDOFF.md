@@ -68,3 +68,45 @@ and tournament settings remain as configured, not newly activated.
 Status: PHASE_5_IN_PROGRESS. First slice fixes resource IDs and exposes
 existing scalar configuration; subsequent anti-farming, observation, leaderboard,
 role/admin UX and exact paired integration remain open.
+
+## Atomic progression candidate
+
+Unreleased version 0.3.0, Runtime API 1, SDK >=0.3,<0.4. CI and future
+artifact build use the published checksum-pinned SDK 0.3.2 wheel, not
+a moving Host branch. The existing public storage.atomic capability is
+required for atomic state, day and receipt writes (no additional Discord
+permissions or scheduler). Host capability admission must be reviewed before
+pairing or enabling the new Skill. No Host or SDK code changes.
+
+Existing config.v1 and member.v1:<member-id> keys remain authoritative.
+Additive receipt.v1:<member-id>:<activity|signal>:<sha256> and
+daily.v1:<member-id>:<UTC-day> rows use the existing scoped storage.
+A transaction checks exact config/member/day and absent receipt before
+committing all writes. Conflicts write nothing; retry the identical key.
+Legacy seenActivity/seenSignals are retained, not evicted. New receipt
+history is durable; no retroactive proof of older evicted keys or historical
+day totals. Do not replay old observations at cutover. Keyless legacy calls
+are still accepted, but cannot provide replay safety; the companion Host must
+always send a stable key. The existing observed metrics remain; new repeatable
+metric achievement progress only advances by fully XP-credited units.
+New fresh defaults propose daily caps 125/120/100 for ordinary participation,
+host, official event, plus 75/100 for existing tournament sources. Existing
+saved event sources with no cap normalize to their old one-unit/day effective
+limit; admin can explicitly choose new values. This is not a live reset.
+
+Role reward intent is persisted in the member row before external effects.
+Local XP/badge/title grants are applied once, and pending role grants are
+bounded and claimed atomically with a 120-second lease. The existing Host role
+adapter is idempotent and permissionless-only. A lost response cannot imply
+ownership; on retry an already-present role is satisfied but unowned. Pending
+role grants are not automatically applied after policy change; exact original
+policy must still match. No automatic removal of pre-existing roles. No
+announcement or audit is sent before XP commits. External delivery is
+best effort; do not treat delivery failure as rollback of saved XP.
+
+No automatic publication or migration. New rows require matched backup rollback;
+0.2.0 does not understand new receipt/day rows or pending role intents, so
+never downgrade a live database in place or replay events from an old adapter.
+Exact Host pairing, native event evidence, member leaderboard and admin UX
+remain separate gates. Retention and storage growth of permanent receipts/day
+rows must be reviewed before broad rollout; no speculative deletion policy.

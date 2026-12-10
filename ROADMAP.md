@@ -117,6 +117,10 @@ Make configuration easier to understand, validate and adopt for third-party oper
 - compatibility examples for Host integrators;
 - release upgrade notes when 0.2.0 is prepared.
 
+## Phase 5 — community progression candidate
+
+**Status:** In progress, unpublished 0.3.0. See [implementation ledger](docs/PHASE5_HANDOFF.md) and [Host coordination #458](https://github.com/Duy-Phan96/GamerHQ/issues/458). Atomic state and durable receipts extend the existing Skill, not a second progression service. Leaderboards, verified activity adapters and owner configuration remain acceptance work. Values and new capability admission require review.
+
 ## Future opportunities
 
 Only pursue with demonstrated user value:

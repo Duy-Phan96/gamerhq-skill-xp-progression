@@ -18,7 +18,7 @@ jobs:
       - name: Install build tooling
         run: python -m pip install --upgrade pip build pytest
       - name: Install immutable compatible GamerHQ Skill SDK
-        run: python -m pip install "https://github.com/Duy-Phan96/GamerHQ/archive/bfe87ced8d44243aa31cc212ba5f8f287e21814e.zip"
+        run: python -m pip install --require-hashes -r requirements-sdk.txt
       - name: Build package
         run: python -m build
       - name: Install wheel

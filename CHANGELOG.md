@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — Unreleased Phase 5 candidate
+
+- Fix real unsigned 64-bit resource IDs; keep XP quantity bounds.
+- Expose existing official/community/tournament XP source and daily cap settings.
+- Use released SDK 0.3.2 atomic storage to commit member state, daily totals and durable observation receipts together. No new Discord permissions or scheduler.
+- Preserve old storage keys, legacy dedupe history and existing configuration values; new proposed event caps apply only to fresh configuration. Existing absent event caps retain the prior one-unit limit until edited.
+- Separate observed activity metrics from fully credited repeatable-achievement metrics.
+- Persist local rewards and role-grant intent before external effects; bounded recovery does not claim ownership of already-present roles.
+- Trusted Host observation only; no actor-supplied activity or signal writes.
+
 ## 0.2.0 - 2026-10-12
 
 - Added public host-neutral external progression signals through `progression.record-signal.v1`.
