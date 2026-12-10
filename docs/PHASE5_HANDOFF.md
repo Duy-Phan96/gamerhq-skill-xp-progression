@@ -1,0 +1,70 @@
+# Phase 5 — XP & Progression implementation ledger
+
+Owner request 2026-12-10; [Host coordination #458](https://github.com/Duy-Phan96/GamerHQ/issues/458).
+Source issue #32, dedicated branch feat/phase5-progression. Mainchat retains
+integration/release/deployment ownership. Do not duplicate the existing Skill
+or private Server Log PR [#215](https://github.com/Duy-Phan96/GamerHQ/pull/215).
+
+## Existing baseline and proposed values
+
+All six proposed values already exist in DEFAULT_CONFIG of published 0.2.0:
+
+| Activity | Existing configured XP |
+| --- | ---: |
+| First Game achievement | 25 once |
+| Voice active window (10 minutes) | 5 |
+| LFG participation | 25 |
+| Event host | 40 |
+| Community event | 50 |
+| Server Booster achievement | 250 once |
+
+They are not final owner-approved changes. Keep persisted config, existing
+achievement IDs, level curve and member storage; no resetting, retroactive
+awards, new server roles, public announcements or deployment. Existing chat
+and tournament settings remain as configured, not newly activated.
+
+## Verified source findings
+
+- Generic integer validator caps Discord member/role/channel IDs at 1,000,000.
+  This rejects real resource IDs; separate strict unsigned 64-bit ID validation
+  fixes it without widening XP amounts or counts.
+- Official community/tournament source values are already validated but absent
+  from scalar admin source controls. Expose existing fields in the current UI
+  schema (no new editor or storage).
+- Activity source fallback cap equals a single call's configured XP, causing
+  uncapped configured events to award base XP only once per UTC day. Daily
+  history is overwritten by a single date; delayed observations can reopen caps.
+- Host voice sampler has no stable dedupe key; retries can award twice after a
+  committed response is lost. Member state uses non-atomic read/modify/write;
+  bounded 500-key activity and signal caches are not durable lifetime receipts.
+- Achievement metrics still grow after source XP caps; repeatable achievement
+  rules require a separate reviewed farming policy. Current metrics describe
+  observed activity; do not silently change their semantics or historical totals.
+- Host uses legacy LFG completed-event adapter. Verify native Event Manager
+  completion and actual attendance/host evidence before issuing XP; no XP
+  from mere event creation, join, application, cancellation or elapsed time alone.
+- Level and role reward model exists; no default reward roles are configured.
+  Existing permissionless-role safety and ownership must be retained.
+- Leaderboard does not exist. Use public scoped storage enumeration and a
+  read-only projection; no duplicate member database. Current SDK compatibility
+  declared >=0.1,<0.2, older than active Host SDK 0.3.2; review released public
+  contracts for atomic storage / enumeration before changing compatibility.
+
+## Candidate policy to review (not applied)
+
+- Base values as above, official participation 50 instead of stacking 25+50;
+  host may also earn host XP if there is independent qualifying evidence.
+- At most 5 rewarded ordinary completions / day and 3 hosted completions / day,
+  proposed explicit limits; no silent change of existing caps.
+- Voice: at least two humans, no AFK, no bots, reject self-deafened participants
+  for new opt-in policy; stable window key and no credit for missed samples.
+- First game and boost: one lifetime award per achievement identity, not per
+  selection/unselect, role re-add or boost renewal.
+- Leaderboard: all-time, current guild and current eligible human members,
+  no private answers/voice histories, explicit opt-in visibility policy.
+- Level roles: configure existing permissionless roles via current rewards;
+  no automatic privileged role/channel creation, no revocation of pre-existing roles.
+
+Status: PHASE_5_IN_PROGRESS. First slice fixes resource IDs and exposes
+existing scalar configuration; subsequent anti-farming, observation, leaderboard,
+role/admin UX and exact paired integration remain open.

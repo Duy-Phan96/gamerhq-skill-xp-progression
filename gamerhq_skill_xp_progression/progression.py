@@ -82,6 +82,12 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
                 ManagementField("lfgXp", "LFG participation XP", "integer", "xpSources.lfgParticipation.xp", minimum=1),
                 ManagementField("eventHostEnabled", "Event host XP", "boolean", "xpSources.eventHost.enabled"),
                 ManagementField("eventHostXp", "Event host XP", "integer", "xpSources.eventHost.xp", minimum=1),
+                ManagementField("communityEventEnabled", "Official community event XP", "boolean", "xpSources.communityEvent.enabled"),
+                ManagementField("communityEventXp", "Official community event XP", "integer", "xpSources.communityEvent.xp", minimum=1),
+                ManagementField("tournamentParticipationEnabled", "Tournament participation XP", "boolean", "xpSources.tournamentParticipation.enabled"),
+                ManagementField("tournamentParticipationXp", "Tournament participation XP", "integer", "xpSources.tournamentParticipation.xp", minimum=1),
+                ManagementField("tournamentWinEnabled", "Tournament win XP", "boolean", "xpSources.tournamentWin.enabled"),
+                ManagementField("tournamentWinXp", "Tournament win XP", "integer", "xpSources.tournamentWin.xp", minimum=1),
             ),
         ),
         ManagementSection(
@@ -302,6 +308,15 @@ def _positive_int(value: Any, name: str, *, minimum: int = 1, maximum: int = 1_0
     return value
 
 
+def _discord_id(value: Any, name: str) -> int:
+    """A portable unsigned 64-bit resource identity, never an XP quantity."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"{name} must be a positive resource ID")
+    if isinstance(value, str) and (not value.isascii() or not value.isdecimal() or len(value) > 20):
+        raise ValueError(f"{name} must be a positive resource ID")
+    return _positive_int(value, name, maximum=(1 << 64) - 1)
+
+
 def _bounded_identifier(value: Any, name: str, *, maximum: int = 80) -> str:
     value = str(value or "").strip().lower()
     allowed = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -466,9 +481,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                     f"reward {reward_id} xp bonus",
                 )
             elif kind in {"role", "channel_access"}:
-                grant["roleId"] = _positive_int(
-                    grant.get("roleId"),
-                    f"reward {reward_id} roleId",
+                grant["roleId"] = _discord_id(
+                    grant.get("roleId"), f"reward {reward_id} roleId",
                 )
             grants.append(grant)
         if not grants:
@@ -485,7 +499,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     if channel_id in (None, "", 0):
         announcements["channelId"] = None
     else:
-        announcements["channelId"] = _positive_int(channel_id, "announcements.channelId")
+        announcements["channelId"] = _discord_id(channel_id, "announcements.channelId")
     for key in ("levelUp", "achievement", "reward"):
         announcements[key] = bool(announcements.get(key, True))
     template = str(announcements.get("template", "")).strip()
@@ -599,7 +613,7 @@ class ProgressionSkill:
         }
 
     async def member_status(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        member_id = _discord_id(payload.get("memberId"), "memberId")
         state = await self._member_state(ctx, member_id)
         config = await self._config(ctx)
         level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
@@ -620,7 +634,7 @@ class ProgressionSkill:
         }
 
     async def record_activity(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        member_id = _discord_id(payload.get("memberId"), "memberId")
         source_id = str(payload.get("source", "")).strip()
         dedupe_key = str(payload.get("dedupeKey", "")).strip()[:160]
         units = _positive_int(payload.get("units", 1), "units", maximum=1000)
@@ -783,7 +797,7 @@ class ProgressionSkill:
                     state["sourceXp"]["reward"] = int(state["sourceXp"].get("reward", 0)) + bonus
                     grants_applied.append({"type": "xp_bonus", "xp": bonus})
                 elif kind in {"role", "channel_access"}:
-                    role_id = _positive_int(grant.get("roleId"), f"reward {reward['id']} roleId")
+                    role_id = _discord_id(grant.get("roleId"), f"reward {reward['id']} roleId")
                     added = await ctx.discord.grant_role(member_id=member_id, role_id=role_id)
                     if added:
                         ownership = f"{reward['id']}:{role_id}"
@@ -869,7 +883,7 @@ class ProgressionSkill:
         }
 
     async def record_signal(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        member_id = _discord_id(payload.get("memberId"), "memberId")
         provider = _bounded_identifier(payload.get("provider"), "provider")
         signal = _bounded_identifier(payload.get("signal"), "signal")
         dedupe_key = str(payload.get("dedupeKey", "")).strip()

@@ -933,6 +933,42 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("First Mate", self.discord.sent[0]["content"])
         self.assertIn("Player One", self.discord.sent[0]["content"])
 
+    async def test_real_unsigned_discord_ids_work_across_activity_signal_status_and_rewards(self):
+        member = 1570000000000000001
+        role = 1570000000000000002
+        channel = 1570000000000000003
+        config = deepcopy(DEFAULT_CONFIG)
+        config["rewards"] = [{
+            "id": "level-two", "name": "Level two", "enabled": True,
+            "trigger": {"type": "xp", "xp": 1},
+            "grants": [{"type": "role", "roleId": str(role)}],
+        }]
+        config["announcements"].update(enabled=True, channelId=str(channel))
+        await self.skill.update_config(self.ctx, {"config": config})
+        first = await self.skill.record_activity(self.ctx, {
+            "memberId": member, "source": "voice", "dedupeKey": "fixture:voice:1",
+        })
+        self.assertEqual(first["awardedXp"], 5)
+        self.assertEqual(first["rewardEvents"][0]["grants"][0]["roleId"], role)
+        self.assertIn(role, self.ctx.discord.roles)
+        signal = await self.skill.record_signal(self.ctx, {
+            "memberId": str(member), "provider": "profile", "signal": "first_game_added",
+            "dedupeKey": "fixture:first-game",
+        })
+        self.assertEqual(signal["totalXp"], 30)
+        status = await self.skill.member_status(self.ctx, {"memberId": member})
+        self.assertEqual(status["memberId"], member)
+        self.assertEqual(status["totalXp"], 30)
+        self.assertEqual(self.ctx.discord.sent[0]["channel_id"], channel)
+        self.assertIn("member.v1:" + str(member), self.ctx.storage.data)
+        self.assertEqual((await self.skill.get_config(self.ctx, {}))["config"]["rewards"][0]["grants"][0]["roleId"], role)
+
+    async def test_invalid_discord_id_does_not_create_member_state(self):
+        for value in (True, False, 0, -1, 1 << 64, 1.5, "1.5", "+123", "１２３"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await self.skill.record_activity(self.ctx, {"memberId": value, "source": "voice"})
+        self.assertFalse(any(key.startswith("member.v1:") for key in self.ctx.storage.data))
+
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)
         config = deepcopy(DEFAULT_CONFIG)
