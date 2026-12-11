@@ -54,14 +54,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Duy-Phan96/GamerHQ
-          ref: 8f194859dcdd3d8bea575270b1b1d532d170e093
+          ref: 428ebc51aba4d89bca3c3abf578246a6890f92e3
           path: compatibility-host
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact public Host and install pinned Host dependencies
         working-directory: compatibility-host
         run: |
-          test "$(git rev-parse HEAD)" = "8f194859dcdd3d8bea575270b1b1d532d170e093"
+          test "$(git rev-parse HEAD)" = "428ebc51aba4d89bca3c3abf578246a6890f92e3"
           git diff --check 37e0e733c53a6dd3738e498cfe0ed2217e5721ce...HEAD
           python -m pip install -r requirements.lock
           python -m pip check
@@ -70,3 +70,47 @@ jobs:
         run: |
           cp ../compatibility/check_host_pairing.py tests/test_progression_candidate_pairing.py
           python -m pytest -q tests/test_progression_candidate_pairing.py tests/test_progression_activity.py tests/test_progression_voice_windows.py tests/test_progression_member_ui.py tests/test_progression_admin.py tests/test_progression_event_completion.py tests/test_progression_event_awards.py tests/test_progression_audit.py tests/test_skill_atomic_storage.py tests/test_skill_discord_host.py
+
+  rc21-offline-pairing:
+    # Offline compatibility check, not a deployment or a release job.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check candidate diff and build installed wheel
+        run: |
+          git diff --check 3824e8ebfc14afecaf509540d2a942a4380fe6a3...HEAD
+          python -m pip install --upgrade pip build pytest
+          python -m pip install --require-hashes -r compatibility/requirements-sdk-rc21.txt
+          python -m build --wheel
+          sha256sum dist/*.whl
+          python -m pip install --no-deps dist/*.whl
+      - uses: actions/checkout@v4
+        with:
+          repository: Duy-Phan96/GamerHQ
+          ref: 2ae8724b98d59c960c1291bb688c1ed82ac010f8
+          path: compatibility-host
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact public Host and install pinned Host dependencies
+        working-directory: compatibility-host
+        run: |
+          test "$(git rev-parse HEAD)" = "2ae8724b98d59c960c1291bb688c1ed82ac010f8"
+          git diff --check f4bedf775716601a373260da0201df489743e4a6...HEAD
+          python -m pip install -r requirements.lock
+          python -m pip check
+      - name: Qualify installed candidate through existing Host Runtime
+        working-directory: compatibility-host
+        run: |
+          cp ../compatibility/check_host_pairing.py tests/test_progression_candidate_pairing.py
+          cp ../compatibility/check_rc21_team_mapping.py tests/test_progression_rc21_team_mapping.py
+          python -m pytest -q tests/test_progression_candidate_pairing.py tests/test_progression_rc21_team_mapping.py tests/test_management_actor_authority.py tests/test_progression_activity.py tests/test_progression_voice_windows.py tests/test_progression_member_ui.py tests/test_progression_admin.py tests/test_progression_event_completion.py tests/test_progression_event_awards.py tests/test_progression_audit.py tests/test_skill_atomic_storage.py tests/test_skill_discord_host.py
