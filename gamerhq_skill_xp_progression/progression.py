@@ -9,20 +9,30 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
+import json
+import time
+import uuid
 from typing import Any, Mapping
 from datetime import datetime, timezone
 
 from skill_runtime.contracts.capabilities import SkillCapability
 from skill_runtime.contracts.lifecycle import SkillHealth
+from skill_runtime.contracts.errors import ResourceNotFoundError
 from skill_runtime.contracts.management import ManagementApiContract, ManagementConflictError
 from skill_runtime.contracts.management_ui import ManagementDocumentBinding, ManagementField, ManagementSection, ManagementUiSchema
 from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.2.0"
+SKILL_VERSION = "0.3.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
+MAX_ROLE_GRANTS_PER_CALL = 10
+ROLE_CLAIM_SECONDS = 120
+MAX_EFFECT_CAS_ATTEMPTS = 8
+MAX_LEADERBOARD_SCAN = 5000
+MAX_LEADERBOARD_MEMBER_LOOKUPS = 100
 
 CONFIG_KEY = "config.v1"
 MEMBER_KEY_PREFIX = "member.v1:"
@@ -30,23 +40,30 @@ MEMBER_KEY_PREFIX = "member.v1:"
 STATUS_API = "progression.status.v1"
 GET_CONFIG_API = "progression.get-config.v1"
 UPDATE_CONFIG_API = "progression.update-config.v1"
+VALIDATE_CONFIG_API = "progression.validate-config.v1"
 PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
+LEADERBOARD_API = "progression.leaderboard.v1"
+LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
 PROGRESSION_MANAGEMENT_APIS = (
     STATUS_API,
     GET_CONFIG_API,
     UPDATE_CONFIG_API,
+    VALIDATE_CONFIG_API,
     PREVIEW_LEVEL_API,
     RECORD_ACTIVITY_API,
     RECORD_SIGNAL_API,
     MEMBER_STATUS_API,
+    LEADERBOARD_API,
+    LEADERBOARD_VISIBILITY_API,
 )
 
 PROGRESSION_CAPABILITIES = (
     SkillCapability.STORAGE_SKILL.value,
+    SkillCapability.STORAGE_ATOMIC.value,
     SkillCapability.AUDIT_WRITE.value,
     SkillCapability.DISCORD_MESSAGES_SEND.value,
     SkillCapability.DISCORD_CHANNELS_READ.value,
@@ -74,14 +91,26 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
                 ManagementField("voiceXp", "Voice XP per window", "integer", "xpSources.voice.xp", minimum=1),
                 ManagementField("voiceWindowMinutes", "Voice window minutes", "integer", "xpSources.voice.windowMinutes", minimum=1),
                 ManagementField("voiceDailyCap", "Voice daily XP cap", "integer", "xpSources.voice.dailyCap", minimum=1),
+                ManagementField("voiceExcludeDeafened", "Exclude deafened voice members", "boolean", "xpSources.voice.excludeDeafened"),
                 ManagementField("chatEnabled", "Chat XP", "boolean", "xpSources.chat.enabled"),
                 ManagementField("chatXp", "Chat XP per activity window", "integer", "xpSources.chat.xp", minimum=1),
                 ManagementField("chatCooldownMinutes", "Chat cooldown minutes", "integer", "xpSources.chat.cooldownMinutes", minimum=1),
                 ManagementField("chatDailyCap", "Chat daily XP cap", "integer", "xpSources.chat.dailyCap", minimum=1),
                 ManagementField("lfgEnabled", "LFG participation XP", "boolean", "xpSources.lfgParticipation.enabled"),
                 ManagementField("lfgXp", "LFG participation XP", "integer", "xpSources.lfgParticipation.xp", minimum=1),
+                ManagementField("lfgDailyCap", "LFG participation daily XP cap", "integer", "xpSources.lfgParticipation.dailyCap", minimum=1),
                 ManagementField("eventHostEnabled", "Event host XP", "boolean", "xpSources.eventHost.enabled"),
                 ManagementField("eventHostXp", "Event host XP", "integer", "xpSources.eventHost.xp", minimum=1),
+                ManagementField("eventHostDailyCap", "Event host daily XP cap", "integer", "xpSources.eventHost.dailyCap", minimum=1),
+                ManagementField("communityEventEnabled", "Official community event XP", "boolean", "xpSources.communityEvent.enabled"),
+                ManagementField("communityEventXp", "Official community event XP", "integer", "xpSources.communityEvent.xp", minimum=1),
+                ManagementField("communityEventDailyCap", "Official community event daily XP cap", "integer", "xpSources.communityEvent.dailyCap", minimum=1),
+                ManagementField("tournamentParticipationEnabled", "Tournament participation XP", "boolean", "xpSources.tournamentParticipation.enabled"),
+                ManagementField("tournamentParticipationXp", "Tournament participation XP", "integer", "xpSources.tournamentParticipation.xp", minimum=1),
+                ManagementField("tournamentParticipationDailyCap", "Tournament participation daily XP cap", "integer", "xpSources.tournamentParticipation.dailyCap", minimum=1),
+                ManagementField("tournamentWinEnabled", "Tournament win XP", "boolean", "xpSources.tournamentWin.enabled"),
+                ManagementField("tournamentWinXp", "Tournament win XP", "integer", "xpSources.tournamentWin.xp", minimum=1),
+                ManagementField("tournamentWinDailyCap", "Tournament win daily XP cap", "integer", "xpSources.tournamentWin.dailyCap", minimum=1),
             ),
         ),
         ManagementSection(
@@ -109,6 +138,14 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
             description="Level, XP and achievement-triggered reward bundles.",
             fields=(
                 ManagementField("rewards", "Rewards", "collection", "rewards"),
+            ),
+        ),
+        ManagementSection(
+            id="leaderboard",
+            title="Leaderboard",
+            description="Optional all-time ranking of members who explicitly opt in.",
+            fields=(
+                ManagementField("leaderboardEnabled", "Enable member leaderboard", "boolean", "leaderboard.enabled"),
             ),
         ),
         ManagementSection(
@@ -144,6 +181,7 @@ DEFAULT_CONFIG = {
             "dailyCap": 180,
             "requiresOtherHuman": True,
             "excludeAfk": True,
+            "excludeDeafened": True,
         },
         "chat": {
             "enabled": True,
@@ -151,11 +189,11 @@ DEFAULT_CONFIG = {
             "cooldownMinutes": 5,
             "dailyCap": 120,
         },
-        "lfgParticipation": {"enabled": True, "xp": 25},
-        "eventHost": {"enabled": True, "xp": 40},
-        "communityEvent": {"enabled": True, "xp": 50},
-        "tournamentParticipation": {"enabled": True, "xp": 75},
-        "tournamentWin": {"enabled": True, "xp": 100},
+        "lfgParticipation": {"enabled": True, "xp": 25, "dailyCap": 125},
+        "eventHost": {"enabled": True, "xp": 40, "dailyCap": 120},
+        "communityEvent": {"enabled": True, "xp": 50, "dailyCap": 100},
+        "tournamentParticipation": {"enabled": True, "xp": 75, "dailyCap": 75},
+        "tournamentWin": {"enabled": True, "xp": 100, "dailyCap": 100},
     },
     "achievements": [
         {
@@ -248,6 +286,7 @@ DEFAULT_CONFIG = {
         },
     ],
     "rewards": [],
+    "leaderboard": {"enabled": False},
     "announcements": {
         "enabled": False,
         "channelId": None,
@@ -302,6 +341,15 @@ def _positive_int(value: Any, name: str, *, minimum: int = 1, maximum: int = 1_0
     return value
 
 
+def _discord_id(value: Any, name: str) -> int:
+    """A portable unsigned 64-bit resource identity, never an XP quantity."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"{name} must be a positive resource ID")
+    if isinstance(value, str) and (not value.isascii() or not value.isdecimal() or len(value) > 20):
+        raise ValueError(f"{name} must be a positive resource ID")
+    return _positive_int(value, name, maximum=(1 << 64) - 1)
+
+
 def _bounded_identifier(value: Any, name: str, *, maximum: int = 80) -> str:
     value = str(value or "").strip().lower()
     allowed = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -329,6 +377,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         item["xp"] = _positive_int(item.get("xp", 1), f"xpSources.{key}.xp")
         if "dailyCap" in item:
             item["dailyCap"] = _positive_int(item["dailyCap"], f"xpSources.{key}.dailyCap")
+        elif key in {"lfgParticipation", "eventHost", "communityEvent", "tournamentParticipation", "tournamentWin"}:
+            # Existing saved sources retain their previous effective single-unit cap.
+            item["dailyCap"] = item["xp"]
         if key == "chat" and "cooldownMinutes" in item:
             item["cooldownMinutes"] = _positive_int(
                 item["cooldownMinutes"],
@@ -344,6 +395,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 item["requiresOtherHuman"] = bool(item["requiresOtherHuman"])
             if "excludeAfk" in item:
                 item["excludeAfk"] = bool(item["excludeAfk"])
+            if type(item.get("excludeDeafened", False)) is not bool:
+                raise ValueError("Voice excludeDeafened must be a boolean")
+            item["excludeDeafened"] = item.get("excludeDeafened", False)
         sources[key] = item
     config["xpSources"] = sources
 
@@ -466,9 +520,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                     f"reward {reward_id} xp bonus",
                 )
             elif kind in {"role", "channel_access"}:
-                grant["roleId"] = _positive_int(
-                    grant.get("roleId"),
-                    f"reward {reward_id} roleId",
+                grant["roleId"] = _discord_id(
+                    grant.get("roleId"), f"reward {reward_id} roleId",
                 )
             grants.append(grant)
         if not grants:
@@ -479,13 +532,18 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         rewards.append(item)
     config["rewards"] = rewards
 
+    leaderboard = config.get("leaderboard", {})
+    if not isinstance(leaderboard, Mapping) or type(leaderboard.get("enabled", False)) is not bool:
+        raise ValueError("Leaderboard enabled must be a boolean")
+    config["leaderboard"] = {"enabled": leaderboard.get("enabled", False)}
+
     announcements = dict(config.get("announcements") or {})
     announcements["enabled"] = bool(announcements.get("enabled", False))
     channel_id = announcements.get("channelId")
     if channel_id in (None, "", 0):
         announcements["channelId"] = None
     else:
-        announcements["channelId"] = _positive_int(channel_id, "announcements.channelId")
+        announcements["channelId"] = _discord_id(channel_id, "announcements.channelId")
     for key in ("levelUp", "achievement", "reward"):
         announcements[key] = bool(announcements.get(key, True))
     template = str(announcements.get("template", "")).strip()
@@ -519,14 +577,17 @@ class ProgressionSkill:
         ctx.management.expose(STATUS_API, self.status)
         ctx.management.expose(GET_CONFIG_API, self.get_config)
         ctx.management.expose(UPDATE_CONFIG_API, self.update_config)
+        ctx.management.expose(VALIDATE_CONFIG_API, self.preview_config)
         ctx.management.expose(PREVIEW_LEVEL_API, self.preview_level)
         ctx.management.expose(RECORD_ACTIVITY_API, self.record_activity)
         ctx.management.expose(RECORD_SIGNAL_API, self.record_signal)
         ctx.management.expose(MEMBER_STATUS_API, self.member_status)
+        ctx.management.expose(LEADERBOARD_API, self.leaderboard)
+        ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
 
     async def enable(self, ctx) -> None:
         if await ctx.storage.get(CONFIG_KEY) is None:
-            await ctx.storage.set(CONFIG_KEY, deepcopy(DEFAULT_CONFIG))
+            await ctx.storage.compare_and_set(CONFIG_KEY, None, deepcopy(DEFAULT_CONFIG))
 
     async def disable(self, ctx) -> None:
         return None
@@ -562,24 +623,40 @@ class ProgressionSkill:
     async def get_config(self, ctx, payload) -> Mapping[str, Any]:
         return {"config": await self._config(ctx)}
 
-    async def update_config(self, ctx, payload) -> Mapping[str, Any]:
-        if "config" not in payload:
+    @staticmethod
+    def _review_config(raw_config, payload):
+        if "config" not in payload or not isinstance(payload["config"], Mapping):
             raise ValueError("config is required")
-        current = await self._config(ctx)
+        current = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
         expected = payload.get("expectedRevision")
         if expected is not None and int(expected) != int(current["revision"]):
             raise ManagementConflictError(
                 "Progression configuration changed. Reopen configuration and review again."
             )
         config = validate_config(payload["config"])
+        return current, config
+
+    async def preview_config(self, ctx, payload) -> Mapping[str, Any]:
+        if "expectedRevision" not in payload:
+            raise ValueError("expectedRevision is required for review")
+        current, config = self._review_config(await ctx.storage.get(CONFIG_KEY), payload)
+        config["revision"] = current["revision"]
+        return {"config": config, "revision": current["revision"], "valid": True}
+
+    async def update_config(self, ctx, payload) -> Mapping[str, Any]:
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        current, config = self._review_config(raw_config, payload)
         config["revision"] = int(current["revision"]) + 1
-        await ctx.storage.set(CONFIG_KEY, config)
+        if not await ctx.storage.compare_and_set(CONFIG_KEY, raw_config, config):
+            raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
         await ctx.audit.write(action="progression.config.updated", target="progression")
         return {"config": config}
 
     async def _member_state(self, ctx, member_id: int) -> dict[str, Any]:
-        key = MEMBER_KEY_PREFIX + str(member_id)
-        state = await ctx.storage.get(key)
+        return self._normalize_member_state(await ctx.storage.get(MEMBER_KEY_PREFIX + str(member_id)))
+
+    @staticmethod
+    def _normalize_member_state(state) -> dict[str, Any]:
         if not isinstance(state, Mapping):
             state = {}
         return {
@@ -587,6 +664,10 @@ class ProgressionSkill:
             "sourceXp": dict(state.get("sourceXp") or {}),
             "dailyXp": dict(state.get("dailyXp") or {}),
             "metrics": dict(state.get("metrics") or {}),
+            "rewardMetrics": dict(state.get("rewardMetrics", state.get("metrics") or {})),
+            "pendingRewards": deepcopy(state.get("pendingRewards") or {}),
+            "leaderboardVisible": state.get("leaderboardVisible") is True,
+            "voiceWindowEnd": int(state.get("voiceWindowEnd", 0)),
             "lastActivity": dict(state.get("lastActivity") or {}),
             "achievements": list(state.get("achievements") or []),
             "achievementCounts": dict(state.get("achievementCounts") or {}),
@@ -598,8 +679,22 @@ class ProgressionSkill:
             "ownedRoleGrants": list(state.get("ownedRoleGrants") or []),
         }
 
+    @staticmethod
+    async def _current_actor(ctx):
+        actor = getattr(ctx, "actor_id", None)
+        if actor is None:
+            raise PermissionError("Use progression as a current server member.")
+        actor = _discord_id(actor, "actorId")
+        member = await ctx.discord.get_member(member_id=actor)
+        if member.id != actor or member.is_bot is not False:
+            raise PermissionError("Use progression as a current server member.")
+        return actor
+
     async def member_status(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        actor = getattr(ctx, "actor_id", None)
+        member_id = _discord_id(payload.get("memberId", actor), "memberId")
+        if actor is not None and member_id != await self._current_actor(ctx):
+            raise PermissionError("Only your own progression status is available.")
         state = await self._member_state(ctx, member_id)
         config = await self._config(ctx)
         level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
@@ -613,29 +708,270 @@ class ProgressionSkill:
             "metrics": state["metrics"],
             "achievements": tuple(state["achievements"]),
             "achievementCounts": dict(state["achievementCounts"]),
+            "achievementDetails": tuple({"id": item["id"], "name": item["name"],
+                "emoji": item.get("emoji", ""), "occurrences": max(1, int(state["achievementCounts"].get(item["id"], 0)))}
+                for item in config["achievements"] if item["id"] in state["achievements"]),
             "badges": tuple(state["badges"]),
             "titles": tuple(state["titles"]),
             "claimedRewards": tuple(state["claimedRewards"]),
             "ownedRoleGrants": tuple(state["ownedRoleGrants"]),
+            "pendingRewardIds": tuple(sorted(state["pendingRewards"])),
+            "leaderboardEnabled": config["leaderboard"]["enabled"],
+            "leaderboardVisible": state["leaderboardVisible"],
         }
 
+    async def leaderboard_visibility(self, ctx, payload):
+        actor = await self._current_actor(ctx)
+        if "memberId" in payload and _discord_id(payload["memberId"], "memberId") != actor:
+            raise PermissionError("Only your own leaderboard visibility can be changed.")
+        visible = payload.get("visible")
+        if type(visible) is not bool:
+            raise ValueError("Choose whether to appear on the leaderboard.")
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        if visible and not config["leaderboard"]["enabled"]:
+            raise ValueError("The server leaderboard is disabled.")
+        key = MEMBER_KEY_PREFIX + str(actor)
+        raw = await ctx.storage.get(key)
+        state = self._normalize_member_state(raw)
+        if state["leaderboardVisible"] == visible:
+            return {"visible": visible, "enabled": config["leaderboard"]["enabled"]}
+        state["leaderboardVisible"] = visible
+        if not await ctx.storage.transact(checks={key: raw, CONFIG_KEY: raw_config}, writes={key: state}):
+            raise ManagementConflictError("Progression changed. Reopen your profile and try again.")
+        return {"visible": visible, "enabled": config["leaderboard"]["enabled"]}
+
+    async def leaderboard(self, ctx, payload):
+        await self._current_actor(ctx)
+        config = await self._config(ctx)
+        if not config["leaderboard"]["enabled"]:
+            return {"enabled": False, "entries": ()}
+        limit = payload.get("limit", 10)
+        if type(limit) is not int or not 1 <= limit <= 25:
+            raise ValueError("Leaderboard size must be 1-25.")
+        candidates = []
+        cursor = ""
+        scanned = 0
+        while True:
+            keys = await ctx.storage.list_keys(prefix=MEMBER_KEY_PREFIX, after=cursor, limit=100)
+            if not keys:
+                break
+            scanned += len(keys)
+            if scanned > MAX_LEADERBOARD_SCAN:
+                raise ValueError("Leaderboard is too large for the current read-only projection.")
+            for key in keys:
+                try:
+                    member_id = _discord_id(key.removeprefix(MEMBER_KEY_PREFIX), "memberId")
+                except ValueError:
+                    continue
+                raw = await ctx.storage.get(key)
+                if isinstance(raw, Mapping) and raw.get("leaderboardVisible") is True:
+                    xp = int(raw.get("totalXp", 0))
+                    if xp > 0:
+                        candidates.append((xp, member_id))
+            cursor = keys[-1]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        entries = []
+        previous_xp, rank = None, 0
+        for position, (xp, member_id) in enumerate(candidates):
+            if position >= MAX_LEADERBOARD_MEMBER_LOOKUPS:
+                raise ValueError("Leaderboard member verification is incomplete. Try again later.")
+            try:
+                member = await ctx.discord.get_member(member_id=member_id)
+            except ResourceNotFoundError:
+                continue
+            if member.id != member_id or member.is_bot is not False:
+                continue
+            # Recheck privacy and XP before publishing a candidate. Never
+            # publish a stale opt-in or silently return an inconsistent rank.
+            current = await self._member_state(ctx, member_id)
+            if not current["leaderboardVisible"]:
+                continue
+            if current["totalXp"] != xp:
+                raise ManagementConflictError("Leaderboard changed. Refresh it.")
+            if xp != previous_xp:
+                rank = len(entries) + 1
+                previous_xp = xp
+            entries.append({"rank": rank, "memberId": str(member_id),
+                "displayName": str(member.display_name)[:100], "totalXp": xp,
+                "level": level_for_xp(xp, config["levelCurve"])[0]})
+            if len(entries) >= limit:
+                break
+        current = await self._config(ctx)
+        if current["revision"] != config["revision"] or not current["leaderboard"]["enabled"]:
+            raise ManagementConflictError("Leaderboard settings changed. Refresh it.")
+        return {"enabled": True, "entries": tuple(entries)}
+
+    @staticmethod
+    def _trusted_observation(ctx):
+        if getattr(ctx, "actor_id", None) is not None:
+            raise PermissionError("Only a trusted Host observation can record progression activity.")
+
+    @staticmethod
+    def _receipt_key(member_id, category, dedupe_key):
+        if not dedupe_key:
+            return None
+        return f"receipt.v1:{member_id}:{category}:{sha256(dedupe_key.encode()).hexdigest()}"
+
+    async def _commit(self, ctx, member_id, raw_member, raw_config, state, *, receipt=None, daily=None):
+        key = MEMBER_KEY_PREFIX + str(member_id)
+        checks = {key: raw_member, CONFIG_KEY: raw_config}
+        writes = {key: state}
+        if receipt is not None:
+            receipt_key, value = receipt
+            checks[receipt_key] = None
+            writes[receipt_key] = value
+        if daily is not None:
+            day_key, before, after = daily
+            checks[day_key] = before
+            writes[day_key] = after
+        if not await ctx.storage.transact(checks=checks, writes=writes):
+            raise ManagementConflictError("Progression state changed. Retry the same observation.")
+
+    @staticmethod
+    def _reward_fingerprint(reward):
+        return sha256(json.dumps(reward, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+    def _prepare_rewards(self, config, state):
+        """Apply local grants once and persist role intent before external effects."""
+        level = level_for_xp(state["totalXp"], config["levelCurve"])[0]
+        events = []
+        claimed = set(state["claimedRewards"])
+        for reward in config["rewards"]:
+            ident = reward["id"]
+            if not reward.get("enabled") or ident in claimed or ident in state["pendingRewards"]:
+                continue
+            trigger = reward["trigger"]
+            matched = (
+                (trigger["type"] == "level" and level >= int(trigger["level"]))
+                or (trigger["type"] == "xp" and state["totalXp"] >= int(trigger["xp"]))
+                or (trigger["type"] == "achievement" and trigger["achievementId"] in state["achievements"])
+            )
+            if not matched:
+                continue
+            local, roles = [], []
+            for grant in reward["grants"]:
+                kind = grant["type"]
+                if kind == "badge":
+                    if grant["badgeId"] not in state["badges"]:
+                        state["badges"].append(grant["badgeId"])
+                        local.append({"type": kind, "value": grant["badgeId"]})
+                elif kind == "title":
+                    if grant["title"] not in state["titles"]:
+                        state["titles"].append(grant["title"])
+                        local.append({"type": kind, "value": grant["title"]})
+                elif kind == "xp_bonus":
+                    bonus = int(grant["xp"])
+                    state["totalXp"] += bonus
+                    state["sourceXp"]["reward"] = int(state["sourceXp"].get("reward", 0)) + bonus
+                    local.append({"type": kind, "xp": bonus})
+                elif kind in {"role", "channel_access"}:
+                    roles.append({"type": kind, "roleId": grant["roleId"], "state": "pending"})
+                elif kind == "announcement":
+                    local.append({"type": kind})
+            if roles:
+                state["pendingRewards"][ident] = {
+                    "name": reward["name"], "policy": self._reward_fingerprint(reward),
+                    "local": local, "roles": roles,
+                }
+            elif local:
+                claimed.add(ident)
+                state["claimedRewards"].append(ident)
+                events.append({"id": ident, "name": reward["name"], "grants": tuple(local)})
+        return events
+
+    async def _settle_role_rewards(self, ctx, member_id):
+        """Bounded idempotent role effects. An ambiguous response never proves ownership."""
+        key = MEMBER_KEY_PREFIX + str(member_id)
+        events = []
+        for _ in range(MAX_ROLE_GRANTS_PER_CALL):
+            raw = await ctx.storage.get(key)
+            state = self._normalize_member_state(raw)
+            if not state["pendingRewards"]:
+                break
+            raw_config = await ctx.storage.get(CONFIG_KEY)
+            config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+            active = {r["id"]: self._reward_fingerprint(r) for r in config["rewards"] if r.get("enabled")}
+            now = int(time.time())
+            selected = None
+            for ident, pending in state["pendingRewards"].items():
+                if active.get(ident) != pending["policy"]:
+                    continue
+                for index, role in enumerate(pending["roles"]):
+                    if role["state"] == "pending" or (role["state"] == "claimed" and role["expiresAt"] <= now):
+                        selected = ident, index, role
+                        break
+                if selected:
+                    break
+            if selected is None:
+                break
+            ident, index, role = selected
+            attempt = uuid.uuid4().hex
+            role.update(state="claimed", attempt=attempt, expiresAt=now + ROLE_CLAIM_SECONDS)
+            if not await ctx.storage.transact(checks={key: raw, CONFIG_KEY: raw_config}, writes={key: state}):
+                continue
+            try:
+                added = await ctx.discord.grant_role(member_id=member_id, role_id=role["roleId"])
+            except Exception:
+                # A later idempotent grant may satisfy the role, but an
+                # already-present role is never assumed to be Skill-owned.
+                break
+            for _ in range(MAX_EFFECT_CAS_ATTEMPTS):
+                before = await ctx.storage.get(key)
+                after = self._normalize_member_state(before)
+                pending = after["pendingRewards"].get(ident)
+                if pending is None:
+                    break
+                receipt = pending["roles"][index]
+                if receipt.get("attempt") != attempt or receipt["state"] != "claimed":
+                    break
+                receipt.update(state="fulfilled", owned=added is True)
+                receipt.pop("attempt", None)
+                receipt.pop("expiresAt", None)
+                if added is True:
+                    ownership = f"{ident}:{receipt['roleId']}"
+                    if ownership not in after["ownedRoleGrants"]:
+                        after["ownedRoleGrants"].append(ownership)
+                completed = all(item["state"] == "fulfilled" for item in pending["roles"])
+                event = None
+                if completed:
+                    after["claimedRewards"].append(ident)
+                    grants = pending["local"] + [{"type": item["type"], "roleId": item["roleId"],
+                        "owned": item["owned"]} for item in pending["roles"]]
+                    event = {"id": ident, "name": pending["name"], "grants": tuple(grants)}
+                    del after["pendingRewards"][ident]
+                if await ctx.storage.compare_and_set(key, before, after):
+                    if event is not None:
+                        events.append(event)
+                    break
+        return events
+
     async def record_activity(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        self._trusted_observation(ctx)
+        member_id = _discord_id(payload.get("memberId"), "memberId")
         source_id = str(payload.get("source", "")).strip()
-        dedupe_key = str(payload.get("dedupeKey", "")).strip()[:160]
+        supplied_key = payload.get("dedupeKey", "")
+        if not isinstance(supplied_key, str) or len(supplied_key) > 160:
+            raise ValueError("dedupeKey must be a string of at most 160 characters")
+        dedupe_key = supplied_key.strip()
+        receipt_key = self._receipt_key(member_id, "activity", dedupe_key)
         units = _positive_int(payload.get("units", 1), "units", maximum=1000)
         occurred_at = _positive_int(payload.get("occurredAt", 0), "occurredAt", minimum=0, maximum=4_102_444_800)
         if occurred_at == 0:
             occurred_at = int(datetime.now(timezone.utc).timestamp())
 
-        config = await self._config(ctx)
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
         source = config["xpSources"].get(source_id)
         if not source or not source.get("enabled"):
             return {"memberId": member_id, "source": source_id, "awardedXp": 0, "reason": "disabled"}
 
-        state = await self._member_state(ctx, member_id)
+        raw_member = await ctx.storage.get(MEMBER_KEY_PREFIX + str(member_id))
+        state = self._normalize_member_state(raw_member)
         previous_level = level_for_xp(state["totalXp"], config["levelCurve"])[0]
-        if dedupe_key and dedupe_key in state["seenActivity"]:
+        if receipt_key and (dedupe_key in state["seenActivity"] or await ctx.storage.get(receipt_key) is not None):
+            recovered = await self._settle_role_rewards(ctx, member_id)
+            state = await self._member_state(ctx, member_id)
             level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
             return {
                 "memberId": member_id,
@@ -647,15 +983,31 @@ class ProgressionSkill:
                 "currentLevelXp": current,
                 "xpToNextLevel": needed,
                 "unlockedAchievements": (),
+                "rewardEvents": tuple(recovered),
+                "announcementSent": False,
             }
+        receipt = (receipt_key, {"source": source_id, "occurredAt": occurred_at}) if receipt_key else None
+        if "windowStartAt" in payload or "windowEndAt" in payload:
+            start, end = payload.get("windowStartAt"), payload.get("windowEndAt")
+            if (source_id != "voice" or units != 1 or receipt is None
+                    or type(start) is not int or type(end) is not int
+                    or start <= 0 or start % 60 or end % 60
+                    or end != occurred_at or end - start != int(source.get("windowMinutes", 10)) * 60
+                    or end > int(datetime.now(timezone.utc).timestamp()) + 60):
+                raise ValueError("Invalid trusted voice observation window.")
+            if start < state["voiceWindowEnd"]:
+                level, current, needed = level_for_xp(state["totalXp"], config["levelCurve"])
+                return {"memberId": member_id, "source": source_id, "reason": "overlap",
+                    "awardedXp": 0, "totalXp": state["totalXp"], "level": level,
+                    "currentLevelXp": current, "xpToNextLevel": needed, "unlockedAchievements": (),
+                    "rewardEvents": (), "announcementSent": False}
+            state["voiceWindowEnd"] = end
         if source_id == "chat":
             cooldown_seconds = int(source.get("cooldownMinutes", 0)) * 60
             last_chat = int(state["lastActivity"].get("chat", 0))
             if cooldown_seconds and last_chat and occurred_at < last_chat + cooldown_seconds:
-                if dedupe_key:
-                    state["seenActivity"].append(dedupe_key)
-                    state["seenActivity"] = state["seenActivity"][-500:]
-                    await ctx.storage.set(MEMBER_KEY_PREFIX + str(member_id), state)
+                if receipt:
+                    await self._commit(ctx, member_id, raw_member, raw_config, state, receipt=receipt)
                 level, current, needed = level_for_xp(
                     state["totalXp"],
                     config["levelCurve"],
@@ -675,7 +1027,9 @@ class ProgressionSkill:
                 }
 
         day = datetime.fromtimestamp(occurred_at, tz=timezone.utc).date().isoformat()
-        daily = dict(state["dailyXp"].get(day) or {})
+        day_key = f"daily.v1:{member_id}:{day}"
+        raw_day = await ctx.storage.get(day_key)
+        daily = dict(raw_day if raw_day is not None else state["dailyXp"].get(day) or {})
         configured = int(source["xp"]) * units
         cap = int(source.get("dailyCap", configured))
         already = int(daily.get(source_id, 0))
@@ -685,17 +1039,18 @@ class ProgressionSkill:
             state["totalXp"] += awarded
             state["sourceXp"][source_id] = int(state["sourceXp"].get(source_id, 0)) + awarded
             daily[source_id] = already + awarded
-            state["dailyXp"] = {day: daily}
+            if day >= max(state["dailyXp"], default=""):
+                state["dailyXp"] = {day: daily}
             if source_id == "chat":
                 state["lastActivity"]["chat"] = occurred_at
 
-        if source_id == "voice":
-            minutes = int(source.get("windowMinutes", 10)) * units
-            state["metrics"]["voiceMinutes"] = int(state["metrics"].get("voiceMinutes", 0)) + minutes
-        elif source_id == "lfgParticipation":
-            state["metrics"]["lfgParticipations"] = int(state["metrics"].get("lfgParticipations", 0)) + units
-        elif source_id == "eventHost":
-            state["metrics"]["eventsHosted"] = int(state["metrics"].get("eventsHosted", 0)) + units
+        metric = {"voice": "voiceMinutes", "lfgParticipation": "lfgParticipations",
+                  "communityEvent": "lfgParticipations", "eventHost": "eventsHosted"}.get(source_id)
+        if metric:
+            multiplier = int(source.get("windowMinutes", 10)) if source_id == "voice" else 1
+            state["metrics"][metric] = int(state["metrics"].get(metric, 0)) + multiplier * units
+            credited = min(units, awarded // int(source["xp"]))
+            state["rewardMetrics"][metric] = int(state["rewardMetrics"].get(metric, 0)) + multiplier * credited
 
         unlocked = []
         owned = set(state["achievements"])
@@ -707,7 +1062,8 @@ class ProgressionSkill:
             if not condition or condition["type"] != "metric_at_least":
                 continue
 
-            metric_value = int(state["metrics"].get(condition["metric"], 0))
+            metric_totals = state["rewardMetrics"] if achievement.get("repeatable") else state["metrics"]
+            metric_value = int(metric_totals.get(condition["metric"], 0))
             threshold = int(condition["threshold"])
             if metric_value < threshold:
                 continue
@@ -746,61 +1102,11 @@ class ProgressionSkill:
                 "totalOccurrences": new_count,
             })
 
-        if dedupe_key:
-            state["seenActivity"].append(dedupe_key)
-            state["seenActivity"] = state["seenActivity"][-500:]
-
-        level_before_rewards = level_for_xp(state["totalXp"], config["levelCurve"])[0]
-        reward_events = []
-        claimed = set(state["claimedRewards"])
-        for reward in config["rewards"]:
-            if not reward.get("enabled") or reward["id"] in claimed:
-                continue
-            trigger = reward["trigger"]
-            matched = (
-                (trigger["type"] == "level" and level_before_rewards >= int(trigger["level"]))
-                or (trigger["type"] == "xp" and state["totalXp"] >= int(trigger["xp"]))
-                or (trigger["type"] == "achievement" and trigger["achievementId"] in state["achievements"])
-            )
-            if not matched:
-                continue
-            grants_applied = []
-            for grant in reward["grants"]:
-                kind = grant["type"]
-                if kind == "badge":
-                    badge_id = str(grant.get("badgeId", "")).strip()
-                    if badge_id and badge_id not in state["badges"]:
-                        state["badges"].append(badge_id)
-                        grants_applied.append({"type": "badge", "value": badge_id})
-                elif kind == "title":
-                    title = str(grant.get("title", "")).strip()[:80]
-                    if title and title not in state["titles"]:
-                        state["titles"].append(title)
-                        grants_applied.append({"type": "title", "value": title})
-                elif kind == "xp_bonus":
-                    bonus = _positive_int(grant.get("xp"), f"reward {reward['id']} xp bonus")
-                    state["totalXp"] += bonus
-                    state["sourceXp"]["reward"] = int(state["sourceXp"].get("reward", 0)) + bonus
-                    grants_applied.append({"type": "xp_bonus", "xp": bonus})
-                elif kind in {"role", "channel_access"}:
-                    role_id = _positive_int(grant.get("roleId"), f"reward {reward['id']} roleId")
-                    added = await ctx.discord.grant_role(member_id=member_id, role_id=role_id)
-                    if added:
-                        ownership = f"{reward['id']}:{role_id}"
-                        if ownership not in state["ownedRoleGrants"]:
-                            state["ownedRoleGrants"].append(ownership)
-                        grants_applied.append({"type": kind, "roleId": role_id, "owned": True})
-                    else:
-                        # Pre-existing roles are never claimed as Progression-owned.
-                        grants_applied.append({"type": kind, "roleId": role_id, "owned": False})
-                elif kind == "announcement":
-                    grants_applied.append({"type": "announcement"})
-            if grants_applied:
-                claimed.add(reward["id"])
-                state["claimedRewards"].append(reward["id"])
-                reward_events.append({"id": reward["id"], "name": reward["name"], "grants": tuple(grants_applied)})
-
-        await ctx.storage.set(MEMBER_KEY_PREFIX + str(member_id), state)
+        reward_events = self._prepare_rewards(config, state)
+        await self._commit(ctx, member_id, raw_member, raw_config, state, receipt=receipt,
+                           daily=(day_key, raw_day, daily))
+        reward_events.extend(await self._settle_role_rewards(ctx, member_id))
+        pending_ids = tuple(sorted((await self._member_state(ctx, member_id))["pendingRewards"]))
         if awarded:
             await ctx.audit.write(
                 action="progression.xp.awarded",
@@ -865,14 +1171,17 @@ class ProgressionSkill:
             "dailyCapReached": bool(source.get("dailyCap") and daily.get(source_id, 0) >= int(source["dailyCap"])),
             "unlockedAchievements": tuple(unlocked),
             "rewardEvents": tuple(reward_events),
+            "pendingRewardIds": pending_ids,
             "announcementSent": announcement_sent,
         }
 
     async def record_signal(self, ctx, payload) -> Mapping[str, Any]:
-        member_id = _positive_int(payload.get("memberId"), "memberId")
+        self._trusted_observation(ctx)
+        member_id = _discord_id(payload.get("memberId"), "memberId")
         provider = _bounded_identifier(payload.get("provider"), "provider")
         signal = _bounded_identifier(payload.get("signal"), "signal")
-        dedupe_key = str(payload.get("dedupeKey", "")).strip()
+        supplied_key = payload.get("dedupeKey", "")
+        dedupe_key = supplied_key.strip() if isinstance(supplied_key, str) else ""
         if not dedupe_key or len(dedupe_key) > 160:
             raise ValueError("dedupeKey is required and must be at most 160 characters")
         occurred_at = _positive_int(
@@ -884,9 +1193,14 @@ class ProgressionSkill:
         if occurred_at == 0:
             occurred_at = int(datetime.now(timezone.utc).timestamp())
 
-        config = await self._config(ctx)
-        state = await self._member_state(ctx, member_id)
-        if dedupe_key in state["seenSignals"]:
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        raw_member = await ctx.storage.get(MEMBER_KEY_PREFIX + str(member_id))
+        state = self._normalize_member_state(raw_member)
+        receipt_key = self._receipt_key(member_id, "signal", dedupe_key)
+        if dedupe_key in state["seenSignals"] or await ctx.storage.get(receipt_key) is not None:
+            recovered = await self._settle_role_rewards(ctx, member_id)
+            state = await self._member_state(ctx, member_id)
             level, current, needed = level_for_xp(
                 state["totalXp"],
                 config["levelCurve"],
@@ -897,7 +1211,7 @@ class ProgressionSkill:
                 "signal": signal,
                 "reason": "duplicate",
                 "unlockedAchievements": (),
-                "rewardEvents": (),
+                "rewardEvents": tuple(recovered),
                 "totalXp": state["totalXp"],
                 "level": level,
                 "currentLevelXp": current,
@@ -905,8 +1219,6 @@ class ProgressionSkill:
                 "announcementSent": False,
             }
 
-        state["seenSignals"].append(dedupe_key)
-        state["seenSignals"] = state["seenSignals"][-500:]
         previous_level = level_for_xp(state["totalXp"], config["levelCurve"])[0]
 
         unlocked = []
@@ -946,73 +1258,11 @@ class ProgressionSkill:
                 "totalOccurrences": new_count,
             })
 
-        reward_events = []
-        claimed = set(state["claimedRewards"])
-        level_before_rewards = level_for_xp(
-            state["totalXp"],
-            config["levelCurve"],
-        )[0]
-        for reward in config["rewards"]:
-            if not reward.get("enabled") or reward["id"] in claimed:
-                continue
-            trigger = reward["trigger"]
-            matched = (
-                (trigger["type"] == "level" and level_before_rewards >= int(trigger["level"]))
-                or (trigger["type"] == "xp" and state["totalXp"] >= int(trigger["xp"]))
-                or (
-                    trigger["type"] == "achievement"
-                    and trigger["achievementId"] in state["achievements"]
-                )
-            )
-            if not matched:
-                continue
-            grants_applied = []
-            for grant in reward["grants"]:
-                kind = grant["type"]
-                if kind == "badge":
-                    badge_id = grant["badgeId"]
-                    if badge_id not in state["badges"]:
-                        state["badges"].append(badge_id)
-                        grants_applied.append({"type": "badge", "value": badge_id})
-                elif kind == "title":
-                    title = grant["title"]
-                    if title not in state["titles"]:
-                        state["titles"].append(title)
-                        grants_applied.append({"type": "title", "value": title})
-                elif kind == "xp_bonus":
-                    bonus = int(grant["xp"])
-                    state["totalXp"] += bonus
-                    state["sourceXp"]["reward"] = int(
-                        state["sourceXp"].get("reward", 0)
-                    ) + bonus
-                    grants_applied.append({"type": "xp_bonus", "xp": bonus})
-                elif kind in {"role", "channel_access"}:
-                    role_id = int(grant["roleId"])
-                    added = await ctx.discord.grant_role(
-                        member_id=member_id,
-                        role_id=role_id,
-                    )
-                    grants_applied.append({
-                        "type": kind,
-                        "roleId": role_id,
-                        "owned": bool(added),
-                    })
-                    if added:
-                        ownership = f"{reward['id']}:{role_id}"
-                        if ownership not in state["ownedRoleGrants"]:
-                            state["ownedRoleGrants"].append(ownership)
-                elif kind == "announcement":
-                    grants_applied.append({"type": "announcement"})
-            if grants_applied:
-                state["claimedRewards"].append(reward["id"])
-                claimed.add(reward["id"])
-                reward_events.append({
-                    "id": reward["id"],
-                    "name": reward["name"],
-                    "grants": tuple(grants_applied),
-                })
-
-        await ctx.storage.set(MEMBER_KEY_PREFIX + str(member_id), state)
+        reward_events = self._prepare_rewards(config, state)
+        await self._commit(ctx, member_id, raw_member, raw_config, state,
+                           receipt=(receipt_key, {"provider": provider, "signal": signal, "occurredAt": occurred_at}))
+        reward_events.extend(await self._settle_role_rewards(ctx, member_id))
+        pending_ids = tuple(sorted((await self._member_state(ctx, member_id))["pendingRewards"]))
         await ctx.audit.write(
             action="progression.signal.recorded",
             target=str(member_id),
@@ -1083,12 +1333,13 @@ class ProgressionSkill:
             "level": level,
             "currentLevelXp": current,
             "xpToNextLevel": needed,
+            "pendingRewardIds": pending_ids,
             "announcementSent": announcement_sent,
             "occurredAt": occurred_at,
         }
 
     async def preview_level(self, ctx, payload) -> Mapping[str, Any]:
-        total_xp = _positive_int(payload.get("totalXp", 0), "totalXp", minimum=0)
+        total_xp = _positive_int(payload.get("totalXp", 0), "totalXp", minimum=0, maximum=(1 << 63) - 1)
         config = await self._config(ctx)
         level, current, needed = level_for_xp(total_xp, config["levelCurve"])
         return {

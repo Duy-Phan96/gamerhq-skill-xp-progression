@@ -1,8 +1,11 @@
+import asyncio
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 from types import SimpleNamespace
 
 from skill_runtime.contracts.management import ManagementConflictError
+from skill_runtime.contracts.errors import ResourceNotFoundError
 from gamerhq_skill_xp_progression.progression import (
     DEFAULT_CONFIG,
     ProgressionSkill,
@@ -18,13 +21,29 @@ class FakeStorage:
         self.data = {}
 
     async def get(self, key):
-        return self.data.get(key)
+        return deepcopy(self.data.get(key))
 
     async def set(self, key, value):
-        self.data[key] = value
+        self.data[key] = deepcopy(value)
 
     async def delete(self, key):
         self.data.pop(key, None)
+
+    async def transact(self, *, checks, writes):
+        if any(self.data.get(key) != value for key, value in checks.items()):
+            return False
+        for key, value in writes.items():
+            if value is None:
+                self.data.pop(key, None)
+            else:
+                self.data[key] = deepcopy(value)
+        return True
+
+    async def compare_and_set(self, key, expected, value):
+        return await self.transact(checks={key: expected}, writes={key: value})
+
+    async def list_keys(self, *, prefix, after="", limit=100):
+        return tuple(sorted(key for key in self.data if key.startswith(prefix) and key > after)[:limit])
 
 
 class FakeAudit:
@@ -41,7 +60,7 @@ class FakeDiscord:
         self.roles = set()
 
     async def get_member(self, *, member_id):
-        return SimpleNamespace(id=member_id, display_name="Player One")
+        return SimpleNamespace(id=member_id, display_name="Player One", is_bot=False)
 
     async def grant_role(self, *, member_id, role_id):
         if role_id in self.roles:
@@ -78,7 +97,7 @@ class ProgressionManagementSchemaTests(unittest.TestCase):
         self.assertEqual(schema.document.expected_revision_key, "expectedRevision")
         self.assertEqual(
             tuple(section.id for section in schema.sections),
-            ("xp-sources", "level-curve", "achievements", "rewards", "announcements"),
+            ("xp-sources", "level-curve", "achievements", "rewards", "leaderboard", "announcements"),
         )
 
     def test_schema_uses_host_neutral_field_types(self):
@@ -932,6 +951,332 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.discord.sent[0]["channel_id"], 555)
         self.assertIn("First Mate", self.discord.sent[0]["content"])
         self.assertIn("Player One", self.discord.sent[0]["content"])
+
+    async def test_real_unsigned_discord_ids_work_across_activity_signal_status_and_rewards(self):
+        member = 1570000000000000001
+        role = 1570000000000000002
+        channel = 1570000000000000003
+        config = deepcopy(DEFAULT_CONFIG)
+        config["rewards"] = [{
+            "id": "level-two", "name": "Level two", "enabled": True,
+            "trigger": {"type": "xp", "xp": 1},
+            "grants": [{"type": "role", "roleId": str(role)}],
+        }]
+        config["announcements"].update(enabled=True, channelId=str(channel))
+        await self.skill.update_config(self.ctx, {"config": config})
+        first = await self.skill.record_activity(self.ctx, {
+            "memberId": member, "source": "voice", "dedupeKey": "fixture:voice:1",
+        })
+        self.assertEqual(first["awardedXp"], 5)
+        self.assertEqual(first["rewardEvents"][0]["grants"][0]["roleId"], role)
+        self.assertIn(role, self.ctx.discord.roles)
+        signal = await self.skill.record_signal(self.ctx, {
+            "memberId": str(member), "provider": "profile", "signal": "first_game_added",
+            "dedupeKey": "fixture:first-game",
+        })
+        self.assertEqual(signal["totalXp"], 30)
+        status = await self.skill.member_status(self.ctx, {"memberId": member})
+        self.assertEqual(status["memberId"], member)
+        self.assertEqual(status["totalXp"], 30)
+        self.assertEqual(self.ctx.discord.sent[0]["channel_id"], channel)
+        self.assertIn("member.v1:" + str(member), self.ctx.storage.data)
+        self.assertEqual((await self.skill.get_config(self.ctx, {}))["config"]["rewards"][0]["grants"][0]["roleId"], role)
+
+    async def test_invalid_discord_id_does_not_create_member_state(self):
+        for value in (True, False, 0, -1, 1 << 64, 1.5, "1.5", "+123", "１２３"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await self.skill.record_activity(self.ctx, {"memberId": value, "source": "voice"})
+        self.assertFalse(any(key.startswith("member.v1:") for key in self.ctx.storage.data))
+
+    async def test_concurrent_same_observation_only_one_commit_across_instances(self):
+        await self.skill.enable(self.ctx)
+        payload = {"memberId": 7, "source": "lfgParticipation", "units": 1,
+                   "occurredAt": 1790000000, "dedupeKey": "event:one:7"}
+        original = self.storage.transact
+        both = asyncio.Event()
+        arrived = 0
+
+        async def barrier(*, checks, writes):
+            nonlocal arrived
+            if any(k.startswith("receipt.v1:") for k in writes):
+                arrived += 1
+                if arrived == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 2)
+            return await original(checks=checks, writes=writes)
+
+        self.storage.transact = barrier
+        results = await asyncio.gather(self.skill.record_activity(self.ctx, payload),
+            ProgressionSkill().record_activity(self.ctx, payload), return_exceptions=True)
+        self.assertEqual(arrived, 2)
+        self.assertEqual(sum(isinstance(x, ManagementConflictError) for x in results), 1)
+        self.assertEqual(sum(isinstance(x, dict) for x in results), 1)
+        self.storage.transact = original
+        replay = await ProgressionSkill().record_activity(self.ctx, payload)
+        self.assertEqual(replay["reason"], "duplicate")
+        self.assertEqual(replay["totalXp"], 75)
+        self.assertEqual(len([k for k in self.storage.data if k.startswith("receipt.v1:")]), 1)
+        self.assertEqual((await self.skill.member_status(self.ctx, {"memberId": 7}))["metrics"]["lfgParticipations"], 1)
+
+    async def test_distinct_parallel_observations_can_retry_without_lost_xp(self):
+        await self.skill.enable(self.ctx)
+        original = self.storage.transact
+        arrived = 0
+        both = asyncio.Event()
+
+        async def barrier(*, checks, writes):
+            nonlocal arrived
+            if any(k.startswith("receipt.v1:") for k in writes):
+                arrived += 1
+                if arrived == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 2)
+            return await original(checks=checks, writes=writes)
+
+        self.storage.transact = barrier
+        payloads = [{"memberId": 7, "source": "voice", "dedupeKey": f"voice:{i}",
+                     "occurredAt": 1790000000 + i * 600} for i in range(2)]
+        results = await asyncio.gather(*(ProgressionSkill().record_activity(self.ctx, p)
+            for p in payloads), return_exceptions=True)
+        self.storage.transact = original
+        self.assertEqual(sum(isinstance(x, ManagementConflictError) for x in results), 1)
+        for payload, result in zip(payloads, results):
+            if isinstance(result, ManagementConflictError):
+                await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual((await self.skill.member_status(self.ctx, {"memberId": 7}))["totalXp"], 10)
+
+    async def test_delayed_observation_cannot_reopen_daily_cap_or_repeatable_milestone(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["xpSources"]["voice"]["dailyCap"] = 5
+        config["achievements"] = [{"id": "repeat", "name": "Repeat", "xp": 10, "enabled": True,
+            "repeatable": True, "condition": {"type": "metric_at_least", "metric": "voiceMinutes",
+                "threshold": 10, "repeatEvery": 10}}]
+        await self.skill.update_config(self.ctx, {"config": config})
+        for i, stamp in enumerate((1790000000, 1790086400, 1790000600)):
+            result = await self.skill.record_activity(self.ctx, {"memberId": 7, "source": "voice",
+                "occurredAt": stamp, "dedupeKey": f"voice:{i}"})
+        self.assertEqual(result["awardedXp"], 0)
+        self.assertEqual(result["unlockedAchievements"], ())
+        self.assertEqual(result["totalXp"], 30)
+        status = await self.skill.member_status(self.ctx, {"memberId": 7})
+        self.assertEqual(status["metrics"]["voiceMinutes"], 30)
+        self.assertEqual(status["achievementCounts"]["repeat"], 2)
+        self.assertEqual(self.storage.data["member.v1:7"]["rewardMetrics"]["voiceMinutes"], 20)
+
+    async def test_durable_receipts_survive_old_500_entry_boundary(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["achievements"] = []
+        await self.skill.update_config(self.ctx, {"config": config})
+        activity = {"memberId": 7, "source": "communityEvent", "occurredAt": 1790000000, "dedupeKey": "first"}
+        signal = {"memberId": 7, "provider": "community", "signal": "finished", "dedupeKey": "first"}
+        await self.skill.record_activity(self.ctx, activity)
+        await self.skill.record_signal(self.ctx, signal)
+        for i in range(501):
+            await self.skill.record_activity(self.ctx, {**activity, "dedupeKey": f"event:{i}"})
+            await self.skill.record_signal(self.ctx, {**signal, "dedupeKey": f"signal:{i}"})
+        restarted = ProgressionSkill()
+        self.assertEqual((await restarted.record_activity(self.ctx, activity))["reason"], "duplicate")
+        self.assertEqual((await restarted.record_signal(self.ctx, signal))["reason"], "duplicate")
+        self.assertEqual((await restarted.member_status(self.ctx, {"memberId": 7}))["totalXp"], 100)
+        self.assertEqual(len([k for k in self.storage.data if k.startswith("receipt.v1:")]), 1004)
+
+    async def test_lost_role_response_keeps_xp_and_does_not_assume_ownership(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["rewards"] = [{"id": "starter", "name": "Starter", "enabled": True,
+            "trigger": {"type": "xp", "xp": 5},
+            "grants": [{"type": "xp_bonus", "xp": 20}, {"type": "role", "roleId": 123}]}]
+        await self.skill.update_config(self.ctx, {"config": config})
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "window"}
+        grant = self.discord.grant_role
+
+        async def lost(**kwargs):
+            await grant(**kwargs)
+            raise TimeoutError()
+
+        with patch.object(self.discord, "grant_role", side_effect=lost) as send, \
+                patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1000):
+            first = await self.skill.record_activity(self.ctx, payload)
+            self.assertEqual(first["totalXp"], 25)
+            self.assertEqual(first["pendingRewardIds"], ("starter",))
+            self.assertEqual(first["rewardEvents"], ())
+            await self.skill.record_activity(self.ctx, payload)
+            send.assert_awaited_once()
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1121):
+            recovered = await ProgressionSkill().record_activity(self.ctx, payload)
+        self.assertEqual(recovered["reason"], "duplicate")
+        self.assertEqual(recovered["totalXp"], 25)
+        self.assertFalse(recovered["rewardEvents"][0]["grants"][-1]["owned"])
+        status = await self.skill.member_status(self.ctx, {"memberId": 7})
+        self.assertEqual(status["pendingRewardIds"], ())
+        self.assertEqual(status["claimedRewards"], ("starter",))
+        self.assertEqual(status["ownedRoleGrants"], ())
+        self.assertEqual(status["sourceXp"]["reward"], 20)
+
+    async def test_changed_reward_policy_does_not_apply_stale_role_intent(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["rewards"] = [{"id": "starter", "name": "Starter", "enabled": True,
+            "trigger": {"type": "xp", "xp": 5}, "grants": [{"type": "role", "roleId": 123}]}]
+        await self.skill.update_config(self.ctx, {"config": config})
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "window"}
+        with patch.object(self.discord, "grant_role", side_effect=PermissionError), \
+                patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1000):
+            await self.skill.record_activity(self.ctx, payload)
+        config["rewards"][0]["grants"][0]["roleId"] = 456
+        await self.skill.update_config(self.ctx, {"config": config})
+        with patch.object(self.discord, "grant_role", wraps=self.discord.grant_role) as send, \
+                patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1121):
+            await self.skill.record_activity(self.ctx, payload)
+            send.assert_not_awaited()
+        self.assertEqual((await self.skill.member_status(self.ctx, {"memberId": 7}))["pendingRewardIds"], ("starter",))
+
+    async def test_legacy_config_and_receipts_remain_readable_without_reset(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["xpSources"]["lfgParticipation"].pop("dailyCap")
+        await self.storage.set("config.v1", config)
+        await self.storage.set("member.v1:7", {"totalXp": 25, "seenActivity": ["old-event"],
+            "metrics": {"lfgParticipations": 1}, "achievements": ["first-mate"]})
+        before = deepcopy(self.storage.data)
+        loaded = (await self.skill.get_config(self.ctx, {}))["config"]
+        self.assertEqual(loaded["xpSources"]["lfgParticipation"]["dailyCap"], 25)
+        self.assertEqual(self.storage.data, before)
+        result = await self.skill.record_activity(self.ctx, {"memberId": 7, "source": "lfgParticipation",
+            "dedupeKey": "old-event"})
+        self.assertEqual(result["reason"], "duplicate")
+        self.assertEqual(self.storage.data, before)
+
+    async def test_member_actor_cannot_forge_activity_or_signal(self):
+        actor_ctx = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+        with self.assertRaises(PermissionError):
+            await self.skill.record_activity(actor_ctx, {"memberId": 7, "source": "voice", "units": 1000})
+        with self.assertRaises(PermissionError):
+            await self.skill.record_signal(actor_ctx, {"memberId": 7, "provider": "discord",
+                "signal": "server_boosted", "dedupeKey": "forged"})
+        self.assertEqual(self.storage.data, {})
+
+    async def test_leaderboard_disabled_by_default_and_visibility_is_actor_bound(self):
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+        self.assertEqual(await self.skill.leaderboard(actor, {}), {"enabled": False, "entries": ()})
+        with self.assertRaises(ValueError):
+            await self.skill.leaderboard_visibility(actor, {"visible": True})
+        with self.assertRaises(PermissionError):
+            await self.skill.leaderboard_visibility(actor, {"memberId": 8, "visible": False})
+        with self.assertRaises(PermissionError):
+            await self.skill.leaderboard(self.ctx, {})
+        with self.assertRaises(PermissionError):
+            await self.skill.member_status(actor, {"memberId": 8})
+        self.assertEqual(self.storage.data, {})
+
+    async def test_leaderboard_only_opted_in_current_humans_and_stable_ties(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        config["leaderboard"]["enabled"] = True
+        await self.skill.update_config(self.ctx, {"config": config})
+        for member, xp, visible in ((7, 100, True), (8, 100, True), (9, 999, False),
+                (10, 800, True), (11, 700, True), (12, 50, True), (13, 0, True)):
+            await self.storage.set(f"member.v1:{member}", {"totalXp": xp, "leaderboardVisible": visible,
+                "metrics": {"voiceMinutes": 999}, "badges": ["private-fixture"]})
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+
+        async def member_info(*, member_id):
+            if member_id == 10:
+                raise ResourceNotFoundError("departed")
+            return SimpleNamespace(id=member_id, display_name=f"Player {member_id}", is_bot=member_id == 11)
+
+        before = deepcopy(self.storage.data)
+        with patch.object(self.discord, "get_member", side_effect=member_info):
+            result = await self.skill.leaderboard(actor, {"limit": 10})
+            self.assertEqual([(x["memberId"], x["rank"], x["totalXp"]) for x in result["entries"]],
+                             [("7", 1, 100), ("8", 1, 100), ("12", 3, 50)])
+            self.assertEqual(set(result["entries"][0]), {"memberId", "displayName", "rank", "level", "totalXp"})
+            self.assertEqual(self.storage.data, before)
+            await self.skill.leaderboard_visibility(actor, {"visible": False})
+            self.assertEqual((await self.skill.member_status(actor, {}))["leaderboardVisible"], False)
+            self.assertNotIn("7", [x["memberId"] for x in (await self.skill.leaderboard(actor, {}))["entries"]])
+            await self.skill.leaderboard_visibility(actor, {"visible": True})
+            self.assertTrue((await self.skill.member_status(actor, {}))["leaderboardVisible"])
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        self.assertEqual(self.storage.data["member.v1:7"]["metrics"], {"voiceMinutes": 999})
+
+    async def test_disabled_leaderboard_allows_opt_out_and_never_awards(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        await self.skill.update_config(self.ctx, {"config": config})
+        await self.storage.set("member.v1:7", {"totalXp": 25, "leaderboardVisible": True})
+        actor = SimpleNamespace(storage=self.storage, audit=self.audit, discord=self.discord, actor_id=7)
+        result = await self.skill.leaderboard_visibility(actor, {"visible": False})
+        self.assertEqual(result, {"visible": False, "enabled": False})
+        self.assertEqual((await self.skill.member_status(actor, {}))["totalXp"], 25)
+        self.assertEqual(self.discord.sent, [])
+
+    async def test_voice_interval_blocks_overlaps_even_with_different_keys_after_restart(self):
+        await self.skill.enable(self.ctx)
+        start = 1780000020
+        self.assertEqual(start % 60, 0)
+        payload = {"memberId": 7, "source": "voice", "units": 1, "windowStartAt": start,
+                   "windowEndAt": start + 600, "occurredAt": start + 600, "dedupeKey": "first-window"}
+        self.assertEqual((await self.skill.record_activity(self.ctx, payload))["awardedXp"], 5)
+        restarted = ProgressionSkill()
+        overlap = {**payload, "windowStartAt": start + 60, "windowEndAt": start + 660,
+                   "occurredAt": start + 660, "dedupeKey": "overlap"}
+        self.assertEqual((await restarted.record_activity(self.ctx, overlap))["reason"], "overlap")
+        self.assertEqual((await restarted.record_activity(self.ctx, payload))["reason"], "duplicate")
+        adjacent = {**payload, "windowStartAt": start + 600, "windowEndAt": start + 1200,
+                    "occurredAt": start + 1200, "dedupeKey": "adjacent"}
+        self.assertEqual((await restarted.record_activity(self.ctx, adjacent))["awardedXp"], 5)
+        self.assertEqual((await restarted.member_status(self.ctx, {"memberId": 7}))["metrics"]["voiceMinutes"], 20)
+
+    async def test_voice_interval_validation_does_not_write_on_invalid_payload(self):
+        await self.skill.enable(self.ctx)
+        start = 1780000020
+        payload = {"memberId": 7, "source": "voice", "units": 1, "windowStartAt": start,
+                   "windowEndAt": start + 600, "occurredAt": start + 600, "dedupeKey": "window"}
+        before = deepcopy(self.storage.data)
+        for override in ({"units": 2}, {"windowEndAt": start + 300},
+                {"windowStartAt": start + 1}, {"dedupeKey": ""}, {"source": "chat"},
+                {"occurredAt": start + 660}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                await self.skill.record_activity(self.ctx, {**payload, **override})
+        self.assertEqual(self.storage.data, before)
+
+    async def test_deafened_policy_fresh_default_and_legacy_compatibility(self):
+        self.assertTrue(DEFAULT_CONFIG["xpSources"]["voice"]["excludeDeafened"])
+        legacy = deepcopy(DEFAULT_CONFIG)
+        legacy["xpSources"]["voice"].pop("excludeDeafened")
+        await self.storage.set("config.v1", legacy)
+        self.assertFalse((await self.skill.get_config(self.ctx, {}))["config"]["xpSources"]["voice"]["excludeDeafened"])
+        self.assertEqual(self.storage.data["config.v1"], legacy)
+
+    async def test_config_preview_normalizes_without_writes_and_rejects_stale(self):
+        await self.skill.enable(self.ctx)
+        before = deepcopy(self.storage.data)
+        config = deepcopy(DEFAULT_CONFIG)
+        config["xpSources"]["voice"]["xp"] = "6"
+        result = await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 1})
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["config"]["xpSources"]["voice"]["xp"], 6)
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(self.storage.data, before)
+        self.assertEqual(self.audit.calls, [])
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 2})
+        with self.assertRaises(ValueError):
+            await self.skill.preview_config(self.ctx, {"config": config})
+        config["xpSources"]["voice"]["xp"] = 0
+        with self.assertRaises(ValueError):
+            await self.skill.preview_config(self.ctx, {"config": config, "expectedRevision": 1})
+        self.assertEqual(self.storage.data, before)
+
+    async def test_official_event_counts_once_for_participation_milestones(self):
+        await self.skill.enable(self.ctx)
+        payload = {"memberId": 7, "source": "communityEvent", "occurredAt": 1790000000,
+                   "dedupeKey": "event:fixture:1789990000:participant:7"}
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["awardedXp"], 50)
+        self.assertEqual(result["unlockedAchievements"][0]["id"], "first-mate")
+        replay = await self.skill.record_activity(self.ctx, {**payload, "source": "lfgParticipation"})
+        self.assertEqual(replay["reason"], "duplicate")
+        status = await self.skill.member_status(self.ctx, {"memberId": 7})
+        self.assertEqual(status["metrics"]["lfgParticipations"], 1)
+        self.assertEqual(status["totalXp"], 100)  # 50 base + first-mate achievement
+        self.assertEqual(status["sourceXp"]["communityEvent"], 50)
 
     async def test_member_status_never_posts_announcement(self):
         await self.skill.enable(self.ctx)

@@ -44,13 +44,14 @@ class StandaloneReadinessTests(unittest.IsolatedAsyncioTestCase):
     def test_identity_management_and_storage_are_frozen(self):
         skill = create_skill()
         self.assertEqual(skill.manifest.id, "progression")
-        self.assertEqual(skill.manifest.version, "0.2.0")
+        self.assertEqual(skill.manifest.version, "0.3.0")
         self.assertEqual(skill.manifest.runtime_api_version, "1")
         self.assertEqual(PROGRESSION_MANAGEMENT_APIS, (
             "progression.status.v1", "progression.get-config.v1",
-            "progression.update-config.v1", "progression.preview-level.v1",
+            "progression.update-config.v1", "progression.validate-config.v1", "progression.preview-level.v1",
             "progression.record-activity.v1", "progression.record-signal.v1",
             "progression.member-status.v1",
+            "progression.leaderboard.v1", "progression.leaderboard-visibility.v1",
         ))
         self.assertEqual(tuple(c.id for c in skill.manifest.management_apis.exposes), PROGRESSION_MANAGEMENT_APIS)
         self.assertEqual(CONFIG_KEY, "config.v1")

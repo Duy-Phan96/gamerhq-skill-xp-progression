@@ -47,9 +47,10 @@ Read-only inspection of public external repositories is allowed when needed to u
 Current compatibility:
 
 - Runtime API: `1`
-- SDK compatibility: `>=0.1,<0.2`
+- SDK compatibility: `>=0.3,<0.4` (Phase 5 candidate; published 0.2.0 unchanged)
 - host capabilities:
   - `storage.skill`
+  - `storage.atomic` (candidate, existing public SDK; Host capability approval required before activation)
   - `audit.write`
   - `discord.messages.send`
   - `discord.channels.read`
