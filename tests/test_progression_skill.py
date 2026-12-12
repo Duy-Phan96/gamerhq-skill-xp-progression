@@ -1298,3 +1298,94 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class AchievementCollectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.ctx = SimpleNamespace(storage=self.storage, discord=FakeDiscord(), actor_id=7)
+        config = deepcopy(DEFAULT_CONFIG)
+        metric = {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 60}
+        signal = {"type": "external_signal", "provider": "private-provider", "signal": "private-signal"}
+        config["achievements"] = [
+            {"id": "standard-id", "name": "Voice Starter", "xp": 1, "condition": metric},
+            {"id": "hidden-secret-id", "name": "Hidden Secret", "description": "Hidden requirement",
+             "emoji": "SECRET", "xp": 1, "collectionKind": "hidden", "condition": signal},
+            {"id": "earned-hidden-id", "name": "Found It", "xp": 1, "collectionKind": "hidden", "condition": signal},
+            {"id": "repeat-id", "name": "Repeat", "xp": 1, "repeatable": True,
+             "condition": {**metric, "repeatEvery": 30}},
+            {"id": "disabled-id", "name": "Disabled", "xp": 1, "enabled": False, "condition": metric},
+            {"id": "special-id", "name": "Special", "xp": 1, "collectionKind": "special", "condition": signal},
+        ]
+        config["rewards"] = []
+        self.storage.data = {"config.v1": config, "member.v1:7": {
+            "totalXp": 200, "achievements": ["earned-hidden-id", "repeat-id", "retired-private"],
+            "achievementCounts": {"earned-hidden-id": 1, "repeat-id": 2},
+            "metrics": {"voiceMinutes": 150}, "rewardMetrics": {"voiceMinutes": 95}},
+            "member.v1:8": {"totalXp": 999, "achievements": ["hidden-secret-id"]}}
+
+    async def test_private_projection_and_hidden_redaction(self):
+        before = deepcopy(self.storage.data)
+        result = await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(result["hiddenLockedCount"], 1)
+        self.assertEqual(result["visibleCount"], 4)
+        self.assertEqual(result["catalogCount"], 5)
+        self.assertEqual(result["earnedCount"], 3)
+        self.assertEqual(result["unavailableCount"], 1)
+        rows = {r["name"]: r for r in result["entries"]}
+        self.assertEqual(rows["Voice Starter"]["progress"], {"current": 60, "target": 60})
+        self.assertEqual(rows["Repeat"]["progress"], {"current": 95, "target": 120})
+        self.assertEqual(rows["Repeat"]["occurrences"], 2)
+        self.assertTrue(rows["Found It"]["unlocked"])
+        self.assertEqual(rows["Found It"]["kind"], "hidden")
+        self.assertIsNone(rows["Found It"]["firstUnlockedAt"])
+        self.assertIsNone(rows["Special"]["progress"])
+        for secret in ("hidden-secret-id", "Hidden Secret", "Hidden requirement", "SECRET",
+                       "private-provider", "private-signal", "retired-private", "Disabled"):
+            self.assertNotIn(secret, repr(result))
+        self.assertEqual(self.storage.data, before)
+
+    async def test_pagination_cannot_reveal_hidden_order_and_clamps(self):
+        first = await self.skill.achievement_collection(self.ctx, {"pageSize": 2})
+        last = await self.skill.achievement_collection(self.ctx, {"page": 999, "pageSize": 2})
+        self.assertEqual(first["pageCount"], 2)
+        self.assertEqual(last["page"], 1)
+        self.assertEqual([x["name"] for x in first["entries"] + last["entries"]],
+                         ["Voice Starter", "Found It", "Repeat", "Special"])
+        self.assertEqual(first["hiddenLockedCount"], last["hiddenLockedCount"])
+
+    async def test_actorless_foreign_target_and_invalid_inputs_are_denied(self):
+        before = deepcopy(self.storage.data)
+        for payload in ({"memberId": 8}, {"memberId": 7}, {"pageSize": 0}, {"pageSize": True},
+                        {"pageSize": 26}, {"page": -1}, {"page": True}, {"kind": "hidden"}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.achievement_collection(self.ctx, payload)
+        self.ctx.actor_id = None
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {})
+        self.ctx.actor_id = 7
+        async def bot_member(*, member_id):
+            return SimpleNamespace(id=member_id, is_bot=True)
+        self.ctx.discord.get_member = bot_member
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(self.storage.data, before)
+
+    async def test_distinct_actor_never_inherits_own_unlocks(self):
+        self.ctx.actor_id = 8
+        result = await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(result["earnedCount"], 1)
+        self.assertEqual(result["hiddenLockedCount"], 1)
+        self.assertTrue(next(x for x in result["entries"] if x["name"] == "Hidden Secret")["unlocked"])
+        self.assertNotIn("Found It", repr(result))
+        self.assertNotIn("retired-private", repr(result))
+
+    def test_collection_kind_validation_does_not_change_legacy_default(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        normalized = validate_config(config)
+        self.assertNotIn("collectionKind", normalized["achievements"][0])
+        config["achievements"][0]["collectionKind"] = "invalid"
+        with self.assertRaises(ValueError):
+            validate_config(config)
