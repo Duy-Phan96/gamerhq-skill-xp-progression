@@ -1481,3 +1481,105 @@ class AchievementUnlockMetadataTests(unittest.IsolatedAsyncioTestCase):
                               "grants": [{"type": "xp_bonus", "xp": 1}]}]
         with self.assertRaises(ValueError):
             validate_config(config)
+
+
+class AppreciationXpTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=None)
+        self.epoch = 1700000000
+        self.config = deepcopy(DEFAULT_CONFIG)
+        self.config["appreciationXp"] = {"enabled": True, "epoch": self.epoch}
+        self.storage.data["config.v1"] = self.config
+
+    def evidence(self, recipient=100, *, start=1700000000, accepted=1700003600):
+        from hashlib import sha256
+        occurrence = f"event:{start}"
+        ident = sha256(f"123:{occurrence}:7:{recipient}".encode()).hexdigest()
+        return {"receiptId": ident, "guildId": 123, "occurrenceId": occurrence,
+                "giverId": "7", "recipientId": str(recipient),
+                "acceptedAt": accepted, "epoch": self.epoch}
+
+    async def test_daily_cap_and_restart_replay_across_utc_days(self):
+        for i in range(20):
+            result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100+i))
+            self.assertEqual(result["awardedXp"], 5)
+        capped = self.evidence(120)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, capped))["reason"], "capped")
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        self.assertNotIn("member.v1:100", self.storage.data)
+        self.skill = ProgressionSkill()
+        next_day = self.evidence(100, start=1700086400, accepted=1700090000)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, next_day))["awardedXp"], 5)
+        result = await self.skill.record_appreciation_receipt(self.ctx, capped)
+        self.assertEqual((result["reason"], result["awardedXp"], result["originalAwardedXp"]),
+                         ("duplicate", 0, 0))
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 105)
+        self.assertEqual(self.storage.data["member.v1:7"]["sourceXp"]["sayThanks"], 105)
+
+    async def test_failed_transaction_does_not_consume_or_award(self):
+        evidence = self.evidence()
+        before = deepcopy(self.storage.data)
+        transact = self.storage.transact
+        async def reject(**kwargs):
+            return False
+        self.storage.transact = reject
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(self.storage.data, before)
+        self.storage.transact = transact
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["awardedXp"], 5)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["reason"], "duplicate")
+
+    async def test_parallel_recipients_at_cap_and_duplicate_retry(self):
+        for i in range(19):
+            await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100+i))
+        transact = self.storage.transact
+        waiting = 0
+        gate = asyncio.Event()
+        async def race(**kwargs):
+            nonlocal waiting
+            waiting += 1
+            if waiting == 2:
+                gate.set()
+            await gate.wait()
+            return await transact(**kwargs)
+        self.storage.transact = race
+        inputs = [self.evidence(119), self.evidence(120)]
+        results = await asyncio.gather(*(self.skill.record_appreciation_receipt(self.ctx, v)
+                                         for v in inputs), return_exceptions=True)
+        self.storage.transact = transact
+        self.assertEqual(sum(isinstance(v, ManagementConflictError) for v in results), 1)
+        for v in inputs:
+            await self.skill.record_appreciation_receipt(self.ctx, v)
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        for v in inputs:
+            self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, v))["reason"], "duplicate")
+
+    async def test_disabled_default_epoch_and_invalid_evidence_fail_closed(self):
+        evidence = self.evidence()
+        self.storage.data["config.v1"] = deepcopy(DEFAULT_CONFIG)
+        before = deepcopy(self.storage.data)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["reason"], "disabled")
+        self.assertEqual(self.storage.data, before)
+        for invalid in ({**evidence, "guildId": 456}, {**evidence, "receiptId": "bad"},
+                        {**evidence, "recipientId": "7"}, {**evidence, "epoch": self.epoch+1}):
+            with self.assertRaises((PermissionError, ValueError)):
+                await self.skill.record_appreciation_receipt(self.ctx, invalid)
+        self.ctx.actor_id = 7
+        with self.assertRaises(PermissionError):
+            await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(self.storage.data, before)
+
+    async def test_configurable_partial_cap_and_other_source_unchanged(self):
+        self.config["appreciationXp"].update(xp=7, dailyCap=10)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100)))["awardedXp"], 7)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101)))["awardedXp"], 3)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(102)))["awardedXp"], 0)
+        self.assertEqual(validate_config(self.config)["xpSources"]["voice"]["dailyCap"], 180)
+        for invalid in ({"enabled": True}, {"xp": True}, {"dailyCap": 0}):
+            config = deepcopy(DEFAULT_CONFIG)
+            config["appreciationXp"] = invalid
+            with self.assertRaises(ValueError):
+                validate_config(config)
