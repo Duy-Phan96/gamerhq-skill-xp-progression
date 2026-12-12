@@ -51,6 +51,7 @@ class StandaloneReadinessTests(unittest.IsolatedAsyncioTestCase):
             "progression.update-config.v1", "progression.validate-config.v1", "progression.preview-level.v1",
             "progression.record-activity.v1", "progression.record-signal.v1",
             "progression.member-status.v1",
+            "progression.achievement-collection.v1",
             "progression.leaderboard.v1", "progression.leaderboard-visibility.v1",
         ))
         self.assertEqual(tuple(c.id for c in skill.manifest.management_apis.exposes), PROGRESSION_MANAGEMENT_APIS)
