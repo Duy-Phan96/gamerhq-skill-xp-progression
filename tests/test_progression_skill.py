@@ -1487,7 +1487,8 @@ class AppreciationXpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.skill = ProgressionSkill()
         self.storage = FakeStorage()
-        self.ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=None)
+        self.ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=None,
+                                   discord=FakeDiscord(), audit=FakeAudit())
         self.epoch = 1700000000
         self.config = deepcopy(DEFAULT_CONFIG)
         self.config["appreciationXp"] = {"enabled": True, "epoch": self.epoch}
@@ -1583,3 +1584,72 @@ class AppreciationXpTests(unittest.IsolatedAsyncioTestCase):
             config["appreciationXp"] = invalid
             with self.assertRaises(ValueError):
                 validate_config(config)
+
+
+    async def test_thanks_advances_existing_level_and_reward_without_receiver_xp(self):
+        self.storage.data["member.v1:7"] = {"totalXp": 120, "sourceXp": {"voice": 120},
+                                           "achievements": ["legacy"], "leaderboardVisible": True}
+        self.config["rewards"] = [{
+            "id": "level-two", "name": "Level two",
+            "trigger": {"type": "level", "level": 2},
+            "grants": [{"type": "role", "roleId": 123}, {"type": "badge", "badgeId": "level-two"},
+                       {"type": "xp_bonus", "xp": 10}], "enabled": True,
+        }]
+        result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual((result["awardedXp"], result["totalXp"], result["level"]), (5, 135, 2))
+        self.assertEqual(result["pendingRewardIds"], ())
+        self.assertEqual(len(result["rewardEvents"]), 1)
+        state = self.storage.data["member.v1:7"]
+        self.assertEqual(state["sourceXp"], {"voice": 120, "sayThanks": 5, "reward": 10})
+        self.assertEqual(state["achievements"], ["legacy"])
+        self.assertTrue(state["leaderboardVisible"])
+        self.assertEqual(state["badges"], ["level-two"])
+        self.assertEqual(state["ownedRoleGrants"], ["level-two:123"])
+        self.assertEqual(state["claimedRewards"], ["level-two"])
+        self.assertNotIn("member.v1:100", self.storage.data)
+        self.assertEqual(self.ctx.audit.calls, [{"action": "progression.xp.awarded",
+            "target": "7", "metadata": {"source": "sayThanks", "xp": 5}}])
+        duplicate = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual((duplicate["reason"], duplicate["totalXp"]), ("duplicate", 135))
+        self.assertEqual(len(self.ctx.audit.calls), 1)
+        self.assertEqual(duplicate["rewardEvents"], ())
+
+    async def test_capped_receipt_does_not_evaluate_new_reward_policy(self):
+        self.config["appreciationXp"]["dailyCap"] = 5
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.config["rewards"] = [{
+            "id": "new-role", "name": "New role", "trigger": {"type": "xp", "xp": 1},
+            "grants": [{"type": "role", "roleId": 123}], "enabled": True,
+        }]
+        capped = await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101))
+        self.assertEqual(capped["reason"], "capped")
+        self.assertEqual(capped["rewardEvents"], ())
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101))
+        self.assertEqual(self.ctx.discord.roles, set())
+        self.assertEqual(self.storage.data["member.v1:7"]["claimedRewards"], [])
+
+    async def test_lost_role_response_recovers_intent_without_double_credit(self):
+        self.config["rewards"] = [{
+            "id": "role-retry", "name": "Role retry", "trigger": {"type": "xp", "xp": 5},
+            "grants": [{"type": "role", "roleId": 123}], "enabled": True,
+        }]
+        grant = self.ctx.discord.grant_role
+        async def lost(**kwargs):
+            await grant(**kwargs)
+            raise TimeoutError("Lost role result")
+        self.ctx.discord.grant_role = lost
+        evidence = self.evidence()
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1700003700):
+            first = await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(first["awardedXp"], 5)
+        self.assertEqual(first["pendingRewardIds"], ("role-retry",))
+        self.ctx.discord.grant_role = grant
+        self.skill = ProgressionSkill()
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1700004000):
+            replay = await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual((replay["reason"], replay["awardedXp"], replay["totalXp"]), ("duplicate", 0, 5))
+        self.assertEqual(replay["pendingRewardIds"], ())
+        self.assertFalse(replay["rewardEvents"][0]["grants"][0]["owned"])
+        self.assertEqual(self.storage.data["member.v1:7"]["ownedRoleGrants"], [])
+        self.assertEqual(self.storage.data["member.v1:7"]["claimedRewards"], ["role-retry"])
