@@ -110,3 +110,52 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.assertEqual((await award_confirmed_occurrence(self.bot,self.guilds[1],evidence,
             not_before=1790000000,now=1790000700))["state"],"processed")
         self.assertEqual(await self.call("member-status",actor=ACTOR),original)
+
+
+    async def test_real_runtime_filtered_catalog_hidden_privacy_and_tenant(self):
+        config = (await self.call("get-config"))["config"]
+        config["achievements"] = [
+            {"id": "secret-filter", "name": "Secret Filter", "xp": 0,
+             "collectionKind": "hidden", "collectionCategory": "appreciation",
+             "condition": {"type": "external_signal", "provider": "fixture", "signal": "hidden"}},
+            {"id": "voice-filter", "name": "Voice Filter", "xp": 0,
+             "collectionCategory": "voice",
+             "condition": {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 60}},
+        ]
+        config["rewards"] = []
+        await self.call("update-config", {"config": config, "expectedRevision": config["revision"]})
+        baseline = await self.call("achievement-collection", actor=ACTOR)
+        for payload in ({"filter": "hidden"}, {"category": "appreciation"},
+                        {"filter": "locked", "category": "appreciation"}):
+            filtered = await self.call("achievement-collection", payload, actor=ACTOR)
+            self.assertEqual(filtered["entries"], ())
+            self.assertEqual(filtered["matchingCount"], 0)
+            for key in ("catalogCount", "visibleCount", "hiddenLockedCount", "earnedCount"):
+                self.assertEqual(filtered[key], baseline[key])
+            self.assertNotIn("Secret Filter", repr(filtered))
+            self.assertNotIn("secret-filter", repr(filtered))
+        self.assertEqual(baseline["hiddenLockedCount"], 1)
+        for actor, payload in ((None, {}), (ACTOR, {"memberId": PEER, "filter": "hidden"})):
+            with self.assertRaises(SkillManagementError):
+                await self.call("achievement-collection", payload, actor=actor)
+        signal = {"memberId": ACTOR, "provider": "fixture", "signal": "hidden",
+                  "dedupeKey": "fixture:filter:unlock", "occurredAt": 1790000000}
+        await self.call("record-signal", signal)
+        earned = await self.call("achievement-collection", {"filter": "hidden",
+            "category": "appreciation"}, actor=ACTOR)
+        self.assertEqual(earned["matchingCount"], 1)
+        self.assertEqual(earned["entries"][0]["name"], "Secret Filter")
+        self.assertEqual(earned["entries"][0]["firstUnlockedAt"], 1790000000)
+        self.assertEqual((await self.call("member-status", actor=ACTOR))["totalXp"], 0)
+        for guild, actor in ((1, PEER), (2, ACTOR)):
+            other = await self.call("achievement-collection", {"category": "appreciation"},
+                                    guild=guild, actor=actor)
+            self.assertNotIn("Secret Filter", repr(other))
+        restarted = GamerHQSkillRuntime(self.bot)
+        self.assertEqual(load_external_skill_packages(restarted, ("progression",)).loaded, ("progression",))
+        await restarted.register_all()
+        await restarted.restore_guild(guild_id=1)
+        self.runtime = restarted
+        self.bot.skill_runtime = restarted
+        self.assertEqual(await self.call("achievement-collection", {"filter": "hidden",
+            "category": "appreciation"}, actor=ACTOR), earned)
