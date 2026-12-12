@@ -71,7 +71,7 @@ jobs:
           cp ../compatibility/check_host_pairing.py tests/test_progression_candidate_pairing.py
           python -m pytest -q tests/test_progression_candidate_pairing.py tests/test_progression_activity.py tests/test_progression_voice_windows.py tests/test_progression_member_ui.py tests/test_progression_admin.py tests/test_progression_event_completion.py tests/test_progression_event_awards.py tests/test_progression_audit.py tests/test_skill_atomic_storage.py tests/test_skill_discord_host.py
 
-  rc24-offline-pairing:
+  r2-catalog-offline-pairing:
     # Offline compatibility check, not a deployment or a release job.
     runs-on: ubuntu-latest
     permissions:
@@ -97,14 +97,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Duy-Phan96/GamerHQ
-          ref: 7092c83de54967293eceab1493053b84201dad13
+          ref: d75cbda982b347f1106ac644d0d696e44878e2f1
           path: compatibility-host
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact public Host and install pinned Host dependencies
         working-directory: compatibility-host
         run: |
-          test "$(git rev-parse HEAD)" = "7092c83de54967293eceab1493053b84201dad13"
+          test "$(git rev-parse HEAD)" = "d75cbda982b347f1106ac644d0d696e44878e2f1"
           git diff --check cb47da077e8cac7fec8b6a1ea973a9ba3565f2ce...HEAD
           python -m pip install -r requirements.lock
           python -m pip check
