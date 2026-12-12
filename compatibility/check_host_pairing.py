@@ -110,3 +110,45 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.assertEqual((await award_confirmed_occurrence(self.bot,self.guilds[1],evidence,
             not_before=1790000000,now=1790000700))["state"],"processed")
         self.assertEqual(await self.call("member-status",actor=ACTOR),original)
+
+    async def test_real_runtime_collection_private_atomic_unlock_and_restart(self):
+        config = (await self.call("get-config"))["config"]
+        config["achievements"] = [
+            {"id": "secret-collection-id", "name": "Secret Collection", "description": "Never show locked",
+             "collectionKind": "hidden", "xp": 0,
+             "condition": {"type": "external_signal", "provider": "fixture", "signal": "hidden"}},
+            {"id": "public-collection-id", "name": "Voice Starter", "xp": 0,
+             "condition": {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 60}},
+        ]
+        config["rewards"] = []
+        await self.call("update-config", {"config": config, "expectedRevision": config["revision"]})
+        before = await self.call("achievement-collection", actor=ACTOR)
+        self.assertEqual(before["hiddenLockedCount"], 1)
+        self.assertEqual(before["earnedCount"], 0)
+        self.assertNotIn("Secret Collection", repr(before))
+        for payload, actor in (({}, None), ({"memberId": PEER}, ACTOR), ({"memberId": ACTOR}, ACTOR)):
+            with self.assertRaises(SkillManagementError):
+                await self.call("achievement-collection", payload, actor=actor)
+        signal = {"memberId": ACTOR, "provider": "fixture", "signal": "hidden",
+                  "dedupeKey": "fixture:collection:1", "occurredAt": 1790000000}
+        award = await self.call("record-signal", signal)
+        self.assertEqual(award["totalXp"], 0)
+        self.assertEqual((await self.call("record-signal", signal))["reason"], "duplicate")
+        after = await self.call("achievement-collection", actor=ACTOR)
+        self.assertEqual(after["earnedCount"], 1)
+        unlocked = next(x for x in after["entries"] if x["name"] == "Secret Collection")
+        self.assertTrue(unlocked["unlocked"])
+        self.assertEqual(unlocked["firstUnlockedAt"], 1790000000)
+        self.assertEqual(unlocked["occurrences"], 1)
+        self.assertNotIn("Secret Collection", repr(await self.call("achievement-collection", actor=PEER)))
+        self.assertNotIn("Secret Collection", repr(await self.call("achievement-collection", guild=2, actor=ACTOR)))
+        self.assertEqual((await self.call("member-status", actor=ACTOR))["totalXp"], 0)
+        restarted = GamerHQSkillRuntime(self.bot)
+        self.assertEqual(load_external_skill_packages(restarted, ("progression",)).loaded, ("progression",))
+        await restarted.register_all()
+        await restarted.restore_guild(guild_id=1)
+        self.runtime = restarted
+        self.bot.skill_runtime = restarted
+        self.assertEqual(await self.call("achievement-collection", actor=ACTOR), after)
+        self.assertEqual((await self.call("record-signal", signal))["reason"], "duplicate")
+        self.assertEqual(await self.call("achievement-collection", actor=ACTOR), after)
