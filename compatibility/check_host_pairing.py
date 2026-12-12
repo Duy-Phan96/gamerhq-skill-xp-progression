@@ -260,6 +260,103 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("get-config"))["config"], original)
 
 
+
+    def duration_payloads(self, *, event_id, start, official, member=ACTOR, host=True, guild=1):
+        import importlib.util
+        if importlib.util.find_spec("services.progression_duration_awards") is None:
+            self.skipTest("Duration planner is only supplied by exact RC26 qualification Host.")
+        from services.progression_duration_awards import (
+            FinalDurationEvidence, QualifiedDuration, plan_duration_awards,
+        )
+        evidence = FinalDurationEvidence(guild_id=guild, event_id=event_id, start_at=start,
+            scheduled_end_at=start+3600, completed_at=start+3600, native=True,
+            status="completed", official=official, epoch=1790000000,
+            members=(QualifiedDuration(member, 3600, 3600 if host else 0),))
+        return plan_duration_awards(evidence, guild_id=guild, epoch=1790000000,
+            now=start+3600, legacy_receipt_exists=False)
+
+    async def test_real_runtime_manual_and_duration_identities_both_orders(self):
+        # Deliberately simulate a mistaken concurrent legacy/new dispatch in
+        # qualification. The production producer gate must prevent it.
+        first, second = 1790000000, 1790007200
+        planned_first = self.duration_payloads(event_id="shared-fixture", start=first, official=False)
+        planned_second = self.duration_payloads(event_id="shared-fixture", start=second, official=False)
+        config = (await self.call("get-config"))["config"]
+        config["achievements"] = []
+        config["rewards"] = []
+        await self.call("update-config", {"config": config, "expectedRevision": config["revision"]})
+        old_first = CompletedOccurrenceEvidence(1, "shared-fixture", first, first+3600,
+            "completed", (ACTOR,), ACTOR, True)
+        result = await award_confirmed_occurrence(self.bot, self.guilds[1], old_first,
+            not_before=first, now=first+3600)
+        self.assertEqual(result["state"], "processed")
+        self.assertEqual((await self.call("member-status", actor=ACTOR))["totalXp"], 90)
+        for payload in planned_first:
+            duplicate = await self.call("record-activity", payload)
+            self.assertEqual((duplicate["reason"], duplicate["awardedXp"]), ("duplicate", 0))
+        for payload, expected in zip(planned_second, (25, 40)):
+            self.assertEqual((await self.call("record-activity", payload))["awardedXp"], expected)
+        old_second = CompletedOccurrenceEvidence(1, "shared-fixture", second, second+3600,
+            "completed", (ACTOR,), ACTOR, True)
+        self.assertEqual((await award_confirmed_occurrence(self.bot, self.guilds[1], old_second,
+            not_before=first, now=second+3600))["state"], "processed")
+        expected = await self.call("member-status", actor=ACTOR)
+        self.assertEqual(expected["totalXp"], 155)
+        self.assertEqual(expected["sourceXp"], {"communityEvent": 50, "lfgParticipation": 25, "eventHost": 80})
+        self.assertEqual(expected["metrics"]["lfgParticipations"], 2)
+        self.assertEqual(expected["metrics"]["eventsHosted"], 2)
+
+        restarted = GamerHQSkillRuntime(self.bot)
+        self.assertEqual(load_external_skill_packages(restarted, ("progression",)).loaded, ("progression",))
+        await restarted.register_all()
+        await restarted.restore_guild(guild_id=1)
+        await restarted.restore_guild(guild_id=2)
+        self.runtime = restarted
+        self.bot.skill_runtime = restarted
+        for payload in (*planned_first, *planned_second):
+            self.assertEqual((await self.call("record-activity", payload))["reason"], "duplicate")
+        self.assertEqual(await self.call("member-status", actor=ACTOR), expected)
+        self.assertEqual((await self.call("member-status", guild=2, actor=ACTOR))["totalXp"], 0)
+        # Exact same activity identity in another tenant is independent.
+        other = self.duration_payloads(event_id="shared-fixture", start=first, official=False,
+                                        guild=2, host=False)[0]
+        self.assertEqual((await self.call("record-activity", other, guild=2))["awardedXp"], 25)
+        self.assertEqual(await self.call("member-status", actor=ACTOR), expected)
+
+    async def test_real_runtime_disabled_is_not_terminal_and_cap_receipt_is_terminal(self):
+        start = 1790000000
+        first, = self.duration_payloads(event_id="cap-first", start=start,
+                                       official=True, member=PEER, host=False)
+        second, = self.duration_payloads(event_id="cap-second", start=start+7200,
+                                        official=True, member=PEER, host=False)
+        config = (await self.call("get-config"))["config"]
+        config["achievements"] = []
+        config["rewards"] = []
+        config["xpSources"]["communityEvent"]["dailyCap"] = 50
+        config["xpSources"]["communityEvent"]["enabled"] = False
+        config = (await self.call("update-config", {"config": config,
+                  "expectedRevision": config["revision"]}))["config"]
+        disabled = await self.call("record-activity", first)
+        self.assertEqual((disabled["reason"], disabled["awardedXp"]), ("disabled", 0))
+        config["xpSources"]["communityEvent"]["enabled"] = True
+        config = (await self.call("update-config", {"config": config,
+                  "expectedRevision": config["revision"]}))["config"]
+        self.assertEqual((await self.call("record-activity", first))["awardedXp"], 50)
+        capped = await self.call("record-activity", second)
+        self.assertEqual(capped["awardedXp"], 0)
+        self.assertTrue(capped["dailyCapReached"])
+        state = await self.call("member-status", actor=PEER)
+        self.assertEqual((state["totalXp"], state["metrics"]["lfgParticipations"]), (50, 2))
+        config["xpSources"]["communityEvent"]["dailyCap"] = 100
+        await self.call("update-config", {"config": config, "expectedRevision": config["revision"]})
+        # Cap was committed, not a transient disabled result. Even after a
+        # cap increase and date change, the original identity cannot pay.
+        replay = await self.call("record-activity", {**second, "occurredAt": second["occurredAt"]+86400})
+        self.assertEqual((replay["reason"], replay["awardedXp"]), ("duplicate", 0))
+        self.assertEqual(await self.call("member-status", actor=PEER), state)
+        self.assertEqual((await self.call("member-status", guild=2, actor=PEER))["totalXp"], 0)
+
+
 def load_released_source():
     """Load exact old source supplied from git show by qualification CI only."""
     import importlib.util
