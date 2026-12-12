@@ -48,6 +48,8 @@ RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
 ACHIEVEMENT_COLLECTION_API = "progression.achievement-collection.v1"
+COLLECTION_FILTERS = ("all", "unlocked", "locked", "standard", "hidden", "special")
+COLLECTION_CATEGORIES = ("general", "voice", "events", "community", "appreciation")
 LEADERBOARD_API = "progression.leaderboard.v1"
 LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
@@ -441,6 +443,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         item["description"] = str(item.get("description", "")).strip()[:300]
         if "collectionKind" in item and item["collectionKind"] not in ("standard", "hidden", "special"):
             raise ValueError("Achievement collectionKind must be standard, hidden or special.")
+        if "collectionCategory" in item and item["collectionCategory"] not in COLLECTION_CATEGORIES:
+            raise ValueError("Unknown achievement collection category.")
         raw_xp = item.get("xp", 1)
         item["xp"] = _positive_int(raw_xp, f"achievement {achievement_id} xp", minimum=0)
         if item["xp"] == 0 and type(raw_xp) is not int:
@@ -754,8 +758,12 @@ class ProgressionSkill:
     async def achievement_collection(self, ctx, payload) -> Mapping[str, Any]:
         """Private, read-only projection of authoritative achievement definitions and progress."""
         actor = await self._current_actor(ctx)
-        if not isinstance(payload, Mapping) or set(payload) - {"page", "pageSize"}:
-            raise ValueError("Only page and pageSize may be selected.")
+        if not isinstance(payload, Mapping) or set(payload) - {"page", "pageSize", "filter", "category"}:
+            raise ValueError("Only page, pageSize, filter and category may be selected.")
+        selected_filter = payload.get("filter", "all")
+        category = payload.get("category", "all")
+        if selected_filter not in COLLECTION_FILTERS or category not in ("all", *COLLECTION_CATEGORIES):
+            raise ValueError("Invalid achievement collection filter.")
         page, page_size = payload.get("page", 0), payload.get("pageSize", 6)
         if type(page) is not int or page < 0 or type(page_size) is not int or not 1 <= page_size <= 25:
             raise ValueError("Invalid achievement collection page.")
@@ -795,17 +803,28 @@ class ProgressionSkill:
                 date = None
             rows.append({"name": item["name"], "emoji": item.get("emoji", ""),
                          "description": item.get("description", ""), "kind": kind,
+                         "category": item.get("collectionCategory", "general"),
                          "unlocked": unlocked, "occurrences": max(1, occurrences) if unlocked else 0,
                          "progress": progress, "firstUnlockedAt": date})
         if await self._config(ctx) != config:
             raise ManagementConflictError("Achievement collection changed. Refresh it.")
-        pages = max(1, (len(rows) + page_size - 1) // page_size)
+        # Always redact before filtering. Global counts never depend on a
+        # requested category/kind; matchingCount covers only visible rows.
+        matching = [row for row in rows
+                    if (category == "all" or row["category"] == category)
+                    and (selected_filter == "all"
+                         or (selected_filter == "unlocked" and row["unlocked"])
+                         or (selected_filter == "locked" and not row["unlocked"])
+                         or selected_filter == row["kind"])]
+        pages = max(1, (len(matching) + page_size - 1) // page_size)
         page = min(page, pages - 1)
-        return {"entries": tuple(rows[page * page_size:(page + 1) * page_size]),
+        return {"entries": tuple(matching[page * page_size:(page + 1) * page_size]),
                 "page": page, "pageSize": page_size, "pageCount": pages,
                 "visibleCount": len(rows), "catalogCount": len(rows) + hidden_locked,
                 "hiddenLockedCount": hidden_locked, "earnedCount": len(owned),
-                "unavailableCount": len(owned - defined)}
+                "unavailableCount": len(owned - defined),
+                "filtersSupported": True, "filter": selected_filter, "category": category,
+                "matchingCount": len(matching)}
 
     async def leaderboard_visibility(self, ctx, payload):
         actor = await self._current_actor(ctx)
