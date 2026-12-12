@@ -1392,6 +1392,63 @@ class AchievementCollectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_filters_preserve_global_counts_and_never_reveal_hidden_category(self):
+        config = self.storage.data["config.v1"]
+        config["achievements"][0]["collectionCategory"] = "voice"
+        config["achievements"][1]["collectionCategory"] = "appreciation"
+        config["achievements"][2]["collectionCategory"] = "events"
+        before = deepcopy(self.storage.data)
+        base = await self.skill.achievement_collection(self.ctx, {})
+        for filt, category, names in (
+                ("unlocked", "all", ["Found It", "Repeat"]),
+                ("locked", "all", ["Voice Starter", "Special"]),
+                ("standard", "voice", ["Voice Starter"]),
+                ("hidden", "all", ["Found It"]),
+                ("special", "all", ["Special"]),
+                ("all", "appreciation", []),
+                ("hidden", "appreciation", []),
+                ("all", "general", ["Repeat", "Special"])):
+            with self.subTest(filter=filt, category=category):
+                result = await self.skill.achievement_collection(self.ctx,
+                    {"filter": filt, "category": category, "page": 99, "pageSize": 25})
+                self.assertEqual([x["name"] for x in result["entries"]], names)
+                self.assertEqual(result["matchingCount"], len(names))
+                self.assertEqual(result["page"], 0)
+                self.assertTrue(result["filtersSupported"])
+                self.assertEqual((result["filter"], result["category"]), (filt, category))
+                for key in ("visibleCount", "catalogCount", "hiddenLockedCount", "earnedCount",
+                            "unavailableCount"):
+                    self.assertEqual(result[key], base[key])
+                self.assertNotIn("Hidden Secret", repr(result))
+                self.assertNotIn("hidden-secret-id", repr(result))
+        self.assertEqual(self.storage.data, before)
+        # Locked hidden metadata changes must not affect any filtered result.
+        config["achievements"][1]["collectionCategory"] = "community"
+        a = await self.skill.achievement_collection(self.ctx, {"category": "appreciation"})
+        config["achievements"][1]["collectionCategory"] = "appreciation"
+        b = await self.skill.achievement_collection(self.ctx, {"category": "appreciation"})
+        self.assertEqual(a, b)
+
+    async def test_filter_validation_and_actor_binding(self):
+        for payload in ({"filter": "unknown"}, {"filter": None}, {"filter": []},
+                        {"category": "secret-category"}, {"category": True},
+                        {"filter": "all", "memberId": 8}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.achievement_collection(self.ctx, payload)
+        self.ctx.actor_id = None
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {"filter": "unlocked"})
+
+    def test_collection_category_optional_and_validated(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        self.assertNotIn("collectionCategory", validate_config(config)["achievements"][0])
+        config["achievements"][0]["collectionCategory"] = "appreciation"
+        self.assertEqual(validate_config(config)["achievements"][0]["collectionCategory"], "appreciation")
+        config["achievements"][0]["collectionCategory"] = "private-dynamic-category"
+        with self.assertRaises(ValueError):
+            validate_config(config)
+
+
 class AchievementUnlockMetadataTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.skill = ProgressionSkill()
