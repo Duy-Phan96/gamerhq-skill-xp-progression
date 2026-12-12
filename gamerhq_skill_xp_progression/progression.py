@@ -45,6 +45,7 @@ PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
+ACHIEVEMENT_COLLECTION_API = "progression.achievement-collection.v1"
 LEADERBOARD_API = "progression.leaderboard.v1"
 LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
@@ -57,6 +58,7 @@ PROGRESSION_MANAGEMENT_APIS = (
     RECORD_ACTIVITY_API,
     RECORD_SIGNAL_API,
     MEMBER_STATUS_API,
+    ACHIEVEMENT_COLLECTION_API,
     LEADERBOARD_API,
     LEADERBOARD_VISIBILITY_API,
 )
@@ -417,6 +419,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("achievement name is required")
         item["emoji"] = str(item.get("emoji", ""))[:16]
         item["description"] = str(item.get("description", "")).strip()[:300]
+        if "collectionKind" in item and item["collectionKind"] not in ("standard", "hidden", "special"):
+            raise ValueError("Achievement collectionKind must be standard, hidden or special.")
         item["xp"] = _positive_int(item.get("xp", 1), f"achievement {achievement_id} xp")
         item["enabled"] = bool(item.get("enabled", True))
         item["repeatable"] = bool(item.get("repeatable", False))
@@ -582,6 +586,7 @@ class ProgressionSkill:
         ctx.management.expose(RECORD_ACTIVITY_API, self.record_activity)
         ctx.management.expose(RECORD_SIGNAL_API, self.record_signal)
         ctx.management.expose(MEMBER_STATUS_API, self.member_status)
+        ctx.management.expose(ACHIEVEMENT_COLLECTION_API, self.achievement_collection)
         ctx.management.expose(LEADERBOARD_API, self.leaderboard)
         ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
 
@@ -719,6 +724,55 @@ class ProgressionSkill:
             "leaderboardEnabled": config["leaderboard"]["enabled"],
             "leaderboardVisible": state["leaderboardVisible"],
         }
+
+    async def achievement_collection(self, ctx, payload) -> Mapping[str, Any]:
+        """Private, read-only projection of authoritative achievement definitions and progress."""
+        actor = await self._current_actor(ctx)
+        if not isinstance(payload, Mapping) or set(payload) - {"page", "pageSize"}:
+            raise ValueError("Only page and pageSize may be selected.")
+        page, page_size = payload.get("page", 0), payload.get("pageSize", 6)
+        if type(page) is not int or page < 0 or type(page_size) is not int or not 1 <= page_size <= 25:
+            raise ValueError("Invalid achievement collection page.")
+
+        config = await self._config(ctx)
+        state = await self._member_state(ctx, actor)
+        owned = set(state["achievements"])
+        defined = set()
+        rows = []
+        hidden_locked = 0
+        for item in config["achievements"]:
+            ident = item["id"]
+            defined.add(ident)
+            unlocked = ident in owned
+            if not unlocked and not item["enabled"]:
+                continue
+            kind = item.get("collectionKind", "standard")
+            # Locked hidden rows are counted only; no row, order, filters or raw identifiers.
+            if not unlocked and kind == "hidden":
+                hidden_locked += 1
+                continue
+            occurrences = int(state["achievementCounts"].get(ident, 0))
+            progress = None
+            condition = item.get("condition")
+            if condition and condition["type"] == "metric_at_least" and (item["repeatable"] or not unlocked):
+                repeatable = item["repeatable"]
+                totals = state["rewardMetrics"] if repeatable else state["metrics"]
+                target = int(condition["threshold"])
+                if repeatable:
+                    target += max(0, occurrences) * int(condition["repeatEvery"])
+                progress = {"current": max(0, min(target, int(totals.get(condition["metric"], 0)))),
+                            "target": target}
+            rows.append({"name": item["name"], "emoji": item.get("emoji", ""),
+                         "description": item.get("description", ""), "kind": kind,
+                         "unlocked": unlocked, "occurrences": max(1, occurrences) if unlocked else 0,
+                         "progress": progress, "firstUnlockedAt": None})
+        pages = max(1, (len(rows) + page_size - 1) // page_size)
+        page = min(page, pages - 1)
+        return {"entries": tuple(rows[page * page_size:(page + 1) * page_size]),
+                "page": page, "pageSize": page_size, "pageCount": pages,
+                "visibleCount": len(rows), "catalogCount": len(rows) + hidden_locked,
+                "hiddenLockedCount": hidden_locked, "earnedCount": len(owned),
+                "unavailableCount": len(owned - defined)}
 
     async def leaderboard_visibility(self, ctx, payload):
         actor = await self._current_actor(ctx)
