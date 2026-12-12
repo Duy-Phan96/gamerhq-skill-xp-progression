@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 import time
 import uuid
 from typing import Any, Mapping
@@ -403,6 +404,24 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             item["excludeDeafened"] = item.get("excludeDeafened", False)
         sources[key] = item
     config["xpSources"] = sources
+
+    # Separate internal policy, intentionally absent on old/default guilds.
+    # No generic activity-source registration or UI activation in this slice.
+    if "appreciationXp" in config:
+        raw = config["appreciationXp"]
+        if not isinstance(raw, Mapping) or set(raw) - {"enabled", "epoch", "xp", "dailyCap"}:
+            raise ValueError("Invalid appreciation XP policy.")
+        enabled = raw.get("enabled", False)
+        epoch = raw.get("epoch")
+        xp, cap = raw.get("xp", 5), raw.get("dailyCap", 100)
+        if (type(enabled) is not bool
+                or (epoch is not None and (type(epoch) is not int or not 0 < epoch <= 4_102_444_800))
+                or (enabled and epoch is None)
+                or type(xp) is not int or not 1 <= xp <= 1_000_000
+                or type(cap) is not int or not 1 <= cap <= 1_000_000):
+            raise ValueError("Invalid appreciation XP policy.")
+        config["appreciationXp"] = {"enabled": enabled, "epoch": epoch, "xp": xp, "dailyCap": cap}
+
 
     achievements = []
     seen = set()
@@ -1026,6 +1045,77 @@ class ProgressionSkill:
                         events.append(event)
                     break
         return events
+
+    async def record_appreciation_receipt(self, ctx, evidence):
+        """Internal-only R3 receipt consumption; not a registered management API.
+
+        The trusted Host must obtain committed evidence from Event Manager,
+        bind the tenant and verify its delivery authority. Never call with
+        user-supplied payloads. The same member/day/receipt CAS as ordinary XP
+        makes both awards and cap rejections terminal for the accepted UTC day.
+        """
+        self._trusted_observation(ctx)
+        if not isinstance(evidence, Mapping) or set(evidence) != {
+            "receiptId", "guildId", "occurrenceId", "giverId", "recipientId",
+            "acceptedAt", "epoch"
+        }:
+            raise ValueError("Invalid appreciation evidence.")
+        guild = getattr(ctx, "guild_id", None)
+        if (type(guild) is not int or not 0 < guild < 2**64
+                or type(evidence["guildId"]) is not int or guild != evidence["guildId"]):
+            raise PermissionError("Trusted matching guild scope required.")
+        giver = _discord_id(evidence["giverId"], "giverId")
+        recipient = _discord_id(evidence["recipientId"], "recipientId")
+        if (str(giver) != evidence["giverId"] or str(recipient) != evidence["recipientId"]
+                or giver == recipient):
+            raise ValueError("Invalid appreciation participants.")
+        occurrence = evidence["occurrenceId"]
+        if not isinstance(occurrence, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}:[1-9][0-9]{0,18}", occurrence):
+            raise ValueError("Invalid occurrence identity.")
+        occurred = evidence["acceptedAt"]
+        epoch = evidence["epoch"]
+        if (type(occurred) is not int or type(epoch) is not int
+                or not 0 < epoch <= int(occurrence.rsplit(":", 1)[1]) <= occurred
+                or occurred > min(4_102_444_800, int(datetime.now(timezone.utc).timestamp()))):
+            raise ValueError("Invalid appreciation acceptance or epoch.")
+        ident = sha256(f"{guild}:{occurrence}:{giver}:{recipient}".encode()).hexdigest()
+        if evidence["receiptId"] != ident:
+            raise ValueError("Invalid appreciation receipt identity.")
+        key = self._receipt_key(giver, "appreciation", ident)
+        previous = await ctx.storage.get(key)
+        if previous is not None:
+            if previous.get("evidence") != dict(evidence):
+                raise ManagementConflictError("Appreciation receipt evidence changed.")
+            return {"receiptId": ident, "memberId": giver, "awardedXp": 0,
+                    "reason": "duplicate", "originalAwardedXp": previous["awardedXp"]}
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        policy = config.get("appreciationXp", {})
+        if not policy.get("enabled") or policy.get("epoch") != epoch:
+            # No receipt written: not an acknowledgeable terminal result.
+            return {"receiptId": ident, "memberId": giver, "awardedXp": 0, "reason": "disabled"}
+        raw_member = await ctx.storage.get(MEMBER_KEY_PREFIX + str(giver))
+        state = self._normalize_member_state(raw_member)
+        day = datetime.fromtimestamp(occurred, tz=timezone.utc).date().isoformat()
+        day_key = f"daily.v1:{giver}:{day}"
+        raw_day = await ctx.storage.get(day_key)
+        daily = dict(raw_day if raw_day is not None else state["dailyXp"].get(day) or {})
+        already = int(daily.get("sayThanks", 0))
+        awarded = max(0, min(policy["xp"], policy["dailyCap"] - already))
+        if awarded:
+            state["totalXp"] += awarded
+            state["sourceXp"]["sayThanks"] = int(state["sourceXp"].get("sayThanks", 0)) + awarded
+            daily["sayThanks"] = already + awarded
+            if day >= max(state["dailyXp"], default=""):
+                state["dailyXp"] = {day: daily}
+        # Even a capped receipt is consumed exactly once, forever. No metric
+        # achievement evaluation or recipient mutation for this delivery.
+        await self._commit(ctx, giver, raw_member, raw_config, state,
+                           receipt=(key, {"evidence": dict(evidence), "awardedXp": awarded}),
+                           daily=(day_key, raw_day, daily))
+        return {"receiptId": ident, "memberId": giver, "awardedXp": awarded,
+                "reason": "awarded" if awarded else "capped",
+                "dailySourceXp": int(daily.get("sayThanks", 0))}
 
     async def record_activity(self, ctx, payload) -> Mapping[str, Any]:
         self._trusted_observation(ctx)
