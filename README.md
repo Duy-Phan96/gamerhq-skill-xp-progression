@@ -52,6 +52,7 @@ GamerHQ Skill Storage is already scoped by guild ID and Skill ID. Because the Sk
 - `progression.record-activity.v1`
 - `progression.record-signal.v1`
 - `progression.member-status.v1`
+- `progression.achievement-collection.v1` (development branch only; actor-bound read-only, no publication)
 - `progression.leaderboard.v1`
 - `progression.leaderboard-visibility.v1`
 
@@ -111,3 +112,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and [SECURIT
 ## Host integration handoff
 
 Progression exposes host-neutral external progression signals independently of any specific Host. The current optional GamerHQ adoption request is documented in [docs/HANDOFF_GAMERHQ_SIGNALS.md](docs/HANDOFF_GAMERHQ_SIGNALS.md).
+
+
+## #511 R2 development checkpoint (not released)
+
+Private additive collection API accepts only `page` (zero-based) and `pageSize` (1–25, default 6); a current trusted nonbot member is required. No memberId, actorless read or filters. It returns visible rows (display fields, kind, earned flag, occurrences, metric progress if known, firstUnlockedAt null for now), bounded pages, visible/catalog/earned/unavailable counts and anonymous locked-hidden count. Hidden locked rows have no positions or metadata. Disabled unearned definitions omitted; earned disabled definitions preserved. No raw achievement/provider/signal identifiers. Optional explicit collectionKind standard/hidden/special; legacy absent means standard. Special time windows are not implemented or activated. Metric progress uses observed metrics for nonrepeatable and credited rewardMetrics plus occurrence threshold for repeatable; external-signal progress unknown. No write, version/tag/capability or default reward change. First unlock timestamp and zero-XP support remain separate atomic compatibility work; private notification delivery requires additional review. See Host #511 and IRM review 7648412748; exact paired CI and independent release approval remain required.
