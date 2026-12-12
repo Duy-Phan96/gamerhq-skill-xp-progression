@@ -159,3 +159,150 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.bot.skill_runtime = restarted
         self.assertEqual(await self.call("achievement-collection", {"filter": "hidden",
             "category": "appreciation"}, actor=ACTOR), earned)
+
+
+    async def test_old_source_roundtrip_retains_new_metadata_and_existing_state(self):
+        old = load_released_source()
+        if old is None:
+            self.skipTest("Exact old source is supplied only by the rollback qualification job.")
+        config = (await self.call("get-config"))["config"]
+        config["achievements"] = [
+            {"id": "candidate-unlock", "name": "Candidate Unlock", "xp": 3,
+             "collectionCategory": "community",
+             "condition": {"type": "external_signal", "provider": "fixture", "signal": "candidate"}},
+            {"id": "older-unlock", "name": "Older Unlock", "xp": 7,
+             "condition": {"type": "external_signal", "provider": "fixture", "signal": "older"}},
+        ]
+        config["rewards"] = []
+        config["leaderboard"]["enabled"] = True
+        config = (await self.call("update-config", {"config": config,
+                  "expectedRevision": config["revision"]}))["config"]
+        self.assertEqual(rollback_blockers(config, old, delivery_quiesced=True,
+                         state_reconciled=True), ())
+        signal = {"memberId": ACTOR, "provider": "fixture", "signal": "candidate",
+                  "dedupeKey": "fixture:rollback:candidate", "occurredAt": 1790000000}
+        await self.call("record-signal", signal)
+        await self.call("leaderboard-visibility", {"visible": True}, actor=ACTOR)
+        before = await self.call("member-status", actor=ACTOR)
+        self.assertEqual(before["totalXp"], 3)
+        collection = await self.call("achievement-collection", actor=ACTOR)
+        self.assertEqual(collection["entries"][0]["firstUnlockedAt"], 1790000000)
+
+        # Real Host SQLite, exact released source class in a separate Runtime.
+        # This is not a test of the released wheel's packaging or admission.
+        legacy = GamerHQSkillRuntime(self.bot)
+        legacy.register(old.ProgressionSkill(), source_kind="external",
+                        source_distribution="gamerhq-skill-xp-progression")
+        await legacy.register_all()
+        await legacy.restore_guild(guild_id=1)
+        await legacy.restore_guild(guild_id=2)
+        self.runtime = legacy
+        self.bot.skill_runtime = legacy
+        self.assertEqual(await self.call("member-status", actor=ACTOR), before)
+        self.assertEqual((await self.call("record-signal", signal))["reason"], "duplicate")
+        previous_config = (await self.call("get-config"))["config"]
+        self.assertEqual(previous_config["achievements"][0]["collectionCategory"], "community")
+        previous_config["announcements"]["enabled"] = False
+        await self.call("update-config", {"config": previous_config,
+                        "expectedRevision": previous_config["revision"]})
+        older_signal = {**signal, "signal": "older", "dedupeKey": "fixture:rollback:older",
+                        "occurredAt": 1790000100}
+        self.assertEqual((await self.call("record-signal", older_signal))["totalXp"], 10)
+        await self.call("leaderboard-visibility", {"visible": False}, actor=ACTOR)
+        legacy_status = await self.call("member-status", actor=ACTOR)
+        self.assertFalse(legacy_status["leaderboardVisible"])
+        self.assertEqual((await self.call("member-status", guild=2, actor=ACTOR))["totalXp"], 0)
+
+        restarted = GamerHQSkillRuntime(self.bot)
+        self.assertEqual(load_external_skill_packages(restarted, ("progression",)).loaded, ("progression",))
+        await restarted.register_all()
+        await restarted.restore_guild(guild_id=1)
+        await restarted.restore_guild(guild_id=2)
+        self.runtime = restarted
+        self.bot.skill_runtime = restarted
+        self.assertEqual(await self.call("member-status", actor=ACTOR), legacy_status)
+        after = await self.call("achievement-collection", actor=ACTOR)
+        rows = {row["name"]: row for row in after["entries"]}
+        self.assertEqual(rows["Candidate Unlock"]["firstUnlockedAt"], 1790000000)
+        self.assertEqual(rows["Candidate Unlock"]["category"], "community")
+        # A first unlock performed by the old writer has no new metadata.
+        self.assertIsNone(rows["Older Unlock"]["firstUnlockedAt"])
+        self.assertEqual((await self.call("record-signal", older_signal))["reason"], "duplicate")
+        self.assertEqual((await self.call("record-signal", signal))["reason"], "duplicate")
+        self.assertEqual(await self.call("member-status", actor=ACTOR), legacy_status)
+        self.assertEqual((await self.call("member-status", guild=2, actor=ACTOR))["totalXp"], 0)
+        self.assertFalse((await self.call("get-config"))["config"]["announcements"]["enabled"])
+
+    async def test_downgrade_review_blocks_incompatible_config_without_rewriting(self):
+        from copy import deepcopy
+        old = load_released_source()
+        if old is None:
+            self.skipTest("Exact old source is supplied only by the rollback qualification job.")
+        original = (await self.call("get-config"))["config"]
+        config = deepcopy(original)
+        config["achievements"][0]["xp"] = 0
+        config["achievements"][0]["enabled"] = False
+        # The old validator rejects even a disabled definition.
+        with self.assertRaises(ValueError):
+            old.validate_config(config)
+        self.assertIn("zero-xp-definition", rollback_blockers(config, old,
+                      delivery_quiesced=True, state_reconciled=True))
+        self.assertEqual((await self.call("get-config"))["config"], original)
+        active = deepcopy(original)
+        active["appreciationXp"] = {"enabled": True, "epoch": 1790000000}
+        old.validate_config(active)  # Syntactically accepted, behavior NOT equivalent.
+        self.assertIn("appreciation-enabled", rollback_blockers(active, old,
+                      delivery_quiesced=True, state_reconciled=True))
+        self.assertEqual(set(rollback_blockers(original, old, delivery_quiesced=False,
+                         state_reconciled=False)), {"delivery-not-quiesced", "state-not-reconciled"})
+        self.assertEqual(rollback_blockers(original, old, delivery_quiesced=True,
+                         state_reconciled=True), ())
+        self.assertEqual((await self.call("get-config"))["config"], original)
+
+
+def load_released_source():
+    """Load exact old source supplied from git show by qualification CI only."""
+    import importlib.util
+    import os
+    import sys
+    path = os.environ.get("GAMERHQ_ROLLBACK_030_SOURCE")
+    if not path:
+        return None
+    name = "_progression_released_030_fixture"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        assert module.SKILL_VERSION == "0.3.0"
+    return sys.modules[name]
+
+
+def rollback_blockers(config, old, *, delivery_quiesced=False, state_reconciled=False):
+    """Read-only REVIEW aid for this exact old source, not a deployment guard.
+
+    No automatic approval: even an empty result requires external release,
+    backup/restore, byte identity and tenant checks. Never modifies config.
+    """
+    from gamerhq_skill_xp_progression.progression import validate_config
+    blockers = []
+    try:
+        normalized = validate_config(config)
+    except (TypeError, ValueError, KeyError):
+        return ("candidate-config-invalid",)
+    if any(item["xp"] == 0 for item in normalized["achievements"]):
+        blockers.append("zero-xp-definition")
+    if normalized.get("appreciationXp", {}).get("enabled") is True:
+        blockers.append("appreciation-enabled")
+    if delivery_quiesced is not True:
+        blockers.append("delivery-not-quiesced")
+    if state_reconciled is not True:
+        blockers.append("state-not-reconciled")
+    try:
+        previous = old.validate_config(config)
+    except (TypeError, ValueError, KeyError):
+        blockers.append("legacy-config-rejected")
+    else:
+        if previous != normalized:
+            blockers.append("legacy-normalization-differs")
+    return tuple(blockers)
