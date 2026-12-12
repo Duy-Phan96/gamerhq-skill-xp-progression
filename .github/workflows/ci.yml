@@ -71,7 +71,7 @@ jobs:
           cp ../compatibility/check_host_pairing.py tests/test_progression_candidate_pairing.py
           python -m pytest -q tests/test_progression_candidate_pairing.py tests/test_progression_activity.py tests/test_progression_voice_windows.py tests/test_progression_member_ui.py tests/test_progression_admin.py tests/test_progression_event_completion.py tests/test_progression_event_awards.py tests/test_progression_audit.py tests/test_skill_atomic_storage.py tests/test_skill_discord_host.py
 
-  r4-stats-ui-offline-pairing:
+  r2-rollback-offline-pairing:
     # Offline compatibility check, not a deployment or a release job.
     runs-on: ubuntu-latest
     permissions:
@@ -108,6 +108,15 @@ jobs:
           git diff --check cb47da077e8cac7fec8b6a1ea973a9ba3565f2ce...HEAD
           python -m pip install -r requirements.lock
           python -m pip check
+      - name: Materialize reviewed legacy source for offline SQLite qualification
+        run: |
+          set -euo pipefail
+          legacy=fa5b21ecb904fe0da0b5361720d34547d99de8f8
+          test "$(git rev-parse "$legacy^{commit}")" = "$legacy"
+          git show "$legacy:gamerhq_skill_xp_progression/progression.py" > "$RUNNER_TEMP/progression_released_030.py"
+          test -s "$RUNNER_TEMP/progression_released_030.py"
+          sha256sum "$RUNNER_TEMP/progression_released_030.py"
+          echo "GAMERHQ_ROLLBACK_030_SOURCE=$RUNNER_TEMP/progression_released_030.py" >> "$GITHUB_ENV"
       - name: Qualify installed candidate through existing Host Runtime
         working-directory: compatibility-host
         run: |
