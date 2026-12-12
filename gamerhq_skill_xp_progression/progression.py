@@ -1086,8 +1086,14 @@ class ProgressionSkill:
         if previous is not None:
             if previous.get("evidence") != dict(evidence):
                 raise ManagementConflictError("Appreciation receipt evidence changed.")
+            # A lost response must not lose already committed role intent.
+            # Do not evaluate new reward definitions on replay or cap receipts.
+            recovered = await self._settle_role_rewards(ctx, giver) if previous["awardedXp"] else []
+            current = await self._member_state(ctx, giver)
             return {"receiptId": ident, "memberId": giver, "awardedXp": 0,
-                    "reason": "duplicate", "originalAwardedXp": previous["awardedXp"]}
+                    "reason": "duplicate", "originalAwardedXp": previous["awardedXp"],
+                    "totalXp": current["totalXp"], "rewardEvents": tuple(recovered),
+                    "pendingRewardIds": tuple(sorted(current["pendingRewards"]))}
         raw_config = await ctx.storage.get(CONFIG_KEY)
         config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
         policy = config.get("appreciationXp", {})
@@ -1108,14 +1114,26 @@ class ProgressionSkill:
             daily["sayThanks"] = already + awarded
             if day >= max(state["dailyXp"], default=""):
                 state["dailyXp"] = {day: daily}
-        # Even a capped receipt is consumed exactly once, forever. No metric
-        # achievement evaluation or recipient mutation for this delivery.
+        # Reuse the existing level/reward engine. Local grants and durable
+        # role intent commit with the source award; cap rejection is terminal
+        # but cannot trigger any extra reward or unrelated metric achievement.
+        reward_events = self._prepare_rewards(config, state) if awarded else []
         await self._commit(ctx, giver, raw_member, raw_config, state,
                            receipt=(key, {"evidence": dict(evidence), "awardedXp": awarded}),
                            daily=(day_key, raw_day, daily))
+        if awarded:
+            reward_events.extend(await self._settle_role_rewards(ctx, giver))
+            await ctx.audit.write(action="progression.xp.awarded", target=str(giver),
+                                  metadata={"source": "sayThanks", "xp": awarded})
+        current = await self._member_state(ctx, giver)
+        level, level_xp, needed = level_for_xp(current["totalXp"], config["levelCurve"])
         return {"receiptId": ident, "memberId": giver, "awardedXp": awarded,
                 "reason": "awarded" if awarded else "capped",
-                "dailySourceXp": int(daily.get("sayThanks", 0))}
+                "dailySourceXp": int(daily.get("sayThanks", 0)),
+                "totalXp": current["totalXp"], "level": level,
+                "currentLevelXp": level_xp, "xpToNextLevel": needed,
+                "rewardEvents": tuple(reward_events),
+                "pendingRewardIds": tuple(sorted(current["pendingRewards"]))}
 
     async def record_activity(self, ctx, payload) -> Mapping[str, Any]:
         self._trusted_observation(ctx)
