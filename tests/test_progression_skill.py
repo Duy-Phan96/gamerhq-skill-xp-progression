@@ -1389,3 +1389,95 @@ class AchievementCollectionTests(unittest.IsolatedAsyncioTestCase):
         config["achievements"][0]["collectionKind"] = "invalid"
         with self.assertRaises(ValueError):
             validate_config(config)
+
+
+
+class AchievementUnlockMetadataTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.discord = FakeDiscord()
+        self.ctx = SimpleNamespace(storage=self.storage, discord=self.discord, audit=FakeAudit())
+        config = deepcopy(DEFAULT_CONFIG)
+        metric = {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 10}
+        signal = {"type": "external_signal", "provider": "test-provider", "signal": "test-signal"}
+        config["achievements"] = [
+            {"id": "metric-zero", "name": "Private Metric", "xp": 0, "condition": metric},
+            {"id": "metric-old", "name": "Existing Bonus", "xp": 2, "condition": metric},
+            {"id": "signal-zero", "name": "Private Signal", "xp": 0, "condition": signal,
+             "collectionKind": "hidden", "repeatable": True},
+            {"id": "old-legacy", "name": "Legacy", "xp": 1, "condition": signal},
+        ]
+        config["rewards"] = []
+        config["announcements"].update(enabled=True, channelId=123, achievement=True,
+                                       reward=False, levelUp=False, template="{achievement_name}")
+        self.storage.data = {"config.v1": config, "member.v1:7": {
+            "totalXp": 0, "achievements": ["old-legacy"]}}
+
+    async def read_collection(self):
+        actor_ctx = SimpleNamespace(storage=self.storage, discord=self.discord, actor_id=7)
+        return {r["name"]: r for r in (await self.skill.achievement_collection(actor_ctx, {}))["entries"]}
+
+    async def test_metric_first_unlocks_commit_with_original_bonus_and_no_zero_public_notice(self):
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "metric-receipt", "occurredAt": 1700000000}
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["awardedXp"], 5)
+        self.assertEqual(result["totalXp"], 7)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"],
+                         {"metric-zero": 1700000000, "metric-old": 1700000000})
+        self.assertEqual([x["content"] for x in self.discord.sent], ["Existing Bonus"])
+        rows = await self.read_collection()
+        self.assertEqual(rows["Private Metric"]["firstUnlockedAt"], 1700000000)
+        self.assertIsNone(rows["Legacy"]["firstUnlockedAt"])
+        await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"],
+                         {"metric-zero": 1700000000, "metric-old": 1700000000})
+        self.assertEqual(len(self.discord.sent), 1)
+
+    async def test_signal_repeat_zero_xp_preserves_date_and_does_not_send_public_announcement(self):
+        payload = {"memberId": 7, "provider": "test-provider", "signal": "test-signal",
+                   "dedupeKey": "signal-first", "occurredAt": 1700000000}
+        first = await self.skill.record_signal(self.ctx, payload)
+        self.assertEqual(first["totalXp"], 0)
+        self.assertTrue(any(x["id"] == "signal-zero" for x in first["unlockedAchievements"]))
+        self.assertEqual(self.discord.sent, [])
+        # Older member-normalizer writes cannot remove the separate metadata key.
+        old_writer_state = self.skill._normalize_member_state(await self.storage.get("member.v1:7"))
+        old_writer_state["leaderboardVisible"] = True
+        await self.storage.set("member.v1:7", old_writer_state)
+        await self.skill.record_signal(self.ctx, {**payload, "dedupeKey": "signal-second",
+                                                  "occurredAt": 1700000100})
+        await self.skill.record_signal(self.ctx, payload)
+        rows = await self.read_collection()
+        self.assertEqual(rows["Private Signal"]["firstUnlockedAt"], 1700000000)
+        self.assertEqual(rows["Private Signal"]["occurrences"], 2)
+        self.assertIsNone(rows["Legacy"]["firstUnlockedAt"])
+        self.assertEqual(self.storage.data["member.v1:7"]["sourceXp"], {})
+        self.assertEqual(self.discord.sent, [])
+
+    async def test_atomic_conflict_leaves_no_timestamp_receipt_or_xp_then_retries(self):
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "metric-receipt", "occurredAt": 1700000000}
+        before = deepcopy(self.storage.data)
+        transact = self.storage.transact
+        async def reject(**kwargs):
+            return False
+        self.storage.transact = reject
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(self.storage.data, before)
+        self.storage.transact = transact
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["totalXp"], 7)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"]["metric-zero"], 1700000000)
+
+    def test_zero_xp_requires_explicit_integer_and_cannot_trigger_reward(self):
+        config = deepcopy(self.storage.data["config.v1"])
+        self.assertEqual(validate_config(config)["achievements"][0]["xp"], 0)
+        config["achievements"][0]["xp"] = False
+        with self.assertRaises(ValueError):
+            validate_config(config)
+        config["achievements"][0]["xp"] = 0
+        config["rewards"] = [{"id": "bad", "trigger": {"type": "achievement", "achievementId": "metric-zero"},
+                              "grants": [{"type": "xp_bonus", "xp": 1}]}]
+        with self.assertRaises(ValueError):
+            validate_config(config)
