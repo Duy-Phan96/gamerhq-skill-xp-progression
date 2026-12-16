@@ -47,7 +47,7 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.bot.skill_runtime = self.runtime
         report = load_external_skill_packages(self.runtime, ("progression",))
         self.assertEqual(report.loaded, ("progression",))
-        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.4.0")
+        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.5.0")
         self.assertFalse(Path(gamerhq_skill_xp_progression.__file__).resolve().is_relative_to(Path.cwd()))
         await self.runtime.register_all()
         for ident in self.guilds:
@@ -89,6 +89,23 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.assertEqual([(row["memberId"],row["totalXp"]) for row in rows],[(str(ACTOR),25)])
         await self.call("leaderboard-visibility",{"visible":False},actor=ACTOR)
         self.assertEqual((await self.call("leaderboard",actor=PEER))["entries"],())
+
+    async def test_real_runtime_xp_history_actor_and_guild_isolation(self):
+        signal = {"memberId": ACTOR, "provider": "profile", "signal": "first_game_added",
+                  "dedupeKey": "history:fixture:first", "occurredAt": 1790000000}
+        await self.call("record-signal", signal)
+        await self.call("record-signal", signal)
+        history = (await self.call("xp-history", actor=ACTOR))["entries"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(set(history[0]), {"source", "xp", "awardedAt"})
+        self.assertEqual((history[0]["source"], history[0]["xp"]), ("achievement", 25))
+        self.assertGreater(history[0]["awardedAt"], 0)
+        self.assertFalse((await self.call("xp-history", actor=PEER))["entries"])
+        self.assertFalse((await self.call("xp-history", guild=2, actor=ACTOR))["entries"])
+        with self.assertRaises(SkillManagementError):
+            await self.call("xp-history", {"memberId": ACTOR}, actor=PEER)
+        with self.assertRaises(SkillManagementError):
+            await self.call("xp-history")
 
     async def test_real_runtime_confirmed_event_receipts_survive_restart(self):
         evidence=CompletedOccurrenceEvidence(1,"paired-fixture",1790000000,1790000600,

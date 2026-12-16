@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.3.0` (unreleased Phase 5 candidate)
+**Version:** `0.5.0` (unreleased XP history candidate)
 
 **Runtime API:** `1`
 
@@ -17,6 +17,7 @@ This repository contains the standalone Progression implementation originally ma
 - Configurable XP sources and daily caps.
 - Deterministic level curve, max level and level previews.
 - Per-member total XP, per-source XP and activity metrics.
+- Private latest XP grants for the current member (up to ten).
 - Declarative metric and external-signal achievement conditions.
 - Repeatable achievements with explicit bounded interval/event semantics.
 - Reward triggers for level, achievement and total XP.
@@ -26,6 +27,41 @@ This repository contains the standalone Progression implementation originally ma
 - Declarative Management UI Schema for generic GamerHQ management surfaces.
 - Atomic activity/signal receipt and member-state writes through `dedupeKey`; legacy receipt history is preserved.
 - Durable per-day cap accounting and bounded post-commit role-grant recovery.
+
+## Private XP history (0.5.0)
+
+Call the new public Management contract `progression.xp-history.v1` with
+an empty object `{}` using the Runtime's authenticated current human
+member actor in the installed guild. There is no actorless access, admin
+override, member ID, guild ID, pagination or filter. The Host must bind the
+actor from the authenticated interaction and render the result privately.
+
+Example response:
+
+```json
+{"entries": [{"source": "voice", "xp": 5, "awardedAt": 1790000000}]}
+```
+
+- Latest ten entries in successful commit order (newest first). A transaction
+  that credits multiple categories yields one entry per credited category
+  (combined achievement or reward XP in that transaction); ties follow a
+  deterministic category order.
+- `awardedAt` is the UTC Unix timestamp (seconds) of award recording, not
+  the earlier observed activity time; `xp` is the actual positive delta,
+  including partial caps. No entry for zero XP, replays or failed transactions.
+- Known source categories: voice, chat, lfgParticipation, eventHost,
+  communityEvent, tournamentParticipation, tournamentWin, sayThanks,
+  achievement, reward; custom source keys are represented as `other` to avoid
+  exposing arbitrary configuration strings. No dedupe keys, IDs, event
+  details, counterparties or raw receipts are returned.
+- The separate bounded `xp-history.v1:<member>` key lives in the same
+  guild-scoped Skill storage and is committed with the original XP state.
+  Existing totals remain intact. History begins with successful 0.5.0 awards:
+  0.4.0 receipts do not consistently record actual deltas, so no unreliable
+  backfill is performed. Awards while an older version is running do not
+  generate history. An empty list means no recorded entries.
+- No new capabilities or Host UI. The release owner qualifies the paired
+  wheel and wires private presentation separately.
 
 ## Architecture boundary
 

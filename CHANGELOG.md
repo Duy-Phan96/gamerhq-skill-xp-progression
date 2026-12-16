@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — Unreleased XP history candidate
+
+- Expose private, read-only `progression.xp-history.v1` for the verified current human member; no member selector, actorless read, or foreign IDs.
+- Keep the latest ten positive committed XP entries per member and guild in `xp-history.v1:<member>`, atomically with the existing award transaction. Includes activity, achievement, reward and existing Say Thanks source credits; no entries for zero XP or replayed grants.
+- Report actual credited XP, stable source category and UTC Unix award time. Legacy aggregate totals and incomplete receipts are preserved; no synthetic historical entries are created.
+- Preserve existing APIs, storage schemas, award policies, permissions and Runtime API 1. Host presentation and release remain separate.
+
 ## 0.4.0 — Say Thanks and achievement collection (GamerHQ #511 R2–R4)
 
 - New actor-bound read-only `progression.achievement-collection.v1`: private My Achievements pages with filters (all, unlocked, locked, standard, hidden, special) and categories; locked hidden entries are counted, never shown.
