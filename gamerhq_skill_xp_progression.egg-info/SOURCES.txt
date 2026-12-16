@@ -1,0 +1,11 @@
+README.md
+pyproject.toml
+gamerhq_skill_xp_progression/__init__.py
+gamerhq_skill_xp_progression/progression.py
+gamerhq_skill_xp_progression.egg-info/PKG-INFO
+gamerhq_skill_xp_progression.egg-info/SOURCES.txt
+gamerhq_skill_xp_progression.egg-info/dependency_links.txt
+gamerhq_skill_xp_progression.egg-info/entry_points.txt
+gamerhq_skill_xp_progression.egg-info/top_level.txt
+tests/test_extraction_readiness.py
+tests/test_progression_skill.py

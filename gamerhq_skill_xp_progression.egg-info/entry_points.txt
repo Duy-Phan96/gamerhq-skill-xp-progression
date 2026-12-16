@@ -1,0 +1,2 @@
+[gamerhq.skills]
+progression = gamerhq_skill_xp_progression:create_skill

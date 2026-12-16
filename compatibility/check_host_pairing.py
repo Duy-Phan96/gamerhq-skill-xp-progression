@@ -47,7 +47,7 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.bot.skill_runtime = self.runtime
         report = load_external_skill_packages(self.runtime, ("progression",))
         self.assertEqual(report.loaded, ("progression",))
-        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.3.0")
+        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.4.0")
         self.assertFalse(Path(gamerhq_skill_xp_progression.__file__).resolve().is_relative_to(Path.cwd()))
         await self.runtime.register_all()
         for ident in self.guilds:
