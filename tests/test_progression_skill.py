@@ -1298,3 +1298,530 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class AchievementCollectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.ctx = SimpleNamespace(storage=self.storage, discord=FakeDiscord(), actor_id=7)
+        config = deepcopy(DEFAULT_CONFIG)
+        metric = {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 60}
+        signal = {"type": "external_signal", "provider": "private-provider", "signal": "private-signal"}
+        config["achievements"] = [
+            {"id": "standard-id", "name": "Voice Starter", "xp": 1, "condition": metric},
+            {"id": "hidden-secret-id", "name": "Hidden Secret", "description": "Hidden requirement",
+             "emoji": "SECRET", "xp": 1, "collectionKind": "hidden", "condition": signal},
+            {"id": "earned-hidden-id", "name": "Found It", "xp": 1, "collectionKind": "hidden", "condition": signal},
+            {"id": "repeat-id", "name": "Repeat", "xp": 1, "repeatable": True,
+             "condition": {**metric, "repeatEvery": 30}},
+            {"id": "disabled-id", "name": "Disabled", "xp": 1, "enabled": False, "condition": metric},
+            {"id": "special-id", "name": "Special", "xp": 1, "collectionKind": "special", "condition": signal},
+        ]
+        config["rewards"] = []
+        self.storage.data = {"config.v1": config, "member.v1:7": {
+            "totalXp": 200, "achievements": ["earned-hidden-id", "repeat-id", "retired-private"],
+            "achievementCounts": {"earned-hidden-id": 1, "repeat-id": 2},
+            "metrics": {"voiceMinutes": 150}, "rewardMetrics": {"voiceMinutes": 95}},
+            "member.v1:8": {"totalXp": 999, "achievements": ["hidden-secret-id"]}}
+
+    async def test_private_projection_and_hidden_redaction(self):
+        before = deepcopy(self.storage.data)
+        result = await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(result["hiddenLockedCount"], 1)
+        self.assertEqual(result["visibleCount"], 4)
+        self.assertEqual(result["catalogCount"], 5)
+        self.assertEqual(result["earnedCount"], 3)
+        self.assertEqual(result["unavailableCount"], 1)
+        rows = {r["name"]: r for r in result["entries"]}
+        self.assertEqual(rows["Voice Starter"]["progress"], {"current": 60, "target": 60})
+        self.assertEqual(rows["Repeat"]["progress"], {"current": 95, "target": 120})
+        self.assertEqual(rows["Repeat"]["occurrences"], 2)
+        self.assertTrue(rows["Found It"]["unlocked"])
+        self.assertEqual(rows["Found It"]["kind"], "hidden")
+        self.assertIsNone(rows["Found It"]["firstUnlockedAt"])
+        self.assertIsNone(rows["Special"]["progress"])
+        for secret in ("hidden-secret-id", "Hidden Secret", "Hidden requirement", "SECRET",
+                       "private-provider", "private-signal", "retired-private", "Disabled"):
+            self.assertNotIn(secret, repr(result))
+        self.assertEqual(self.storage.data, before)
+
+    async def test_pagination_cannot_reveal_hidden_order_and_clamps(self):
+        first = await self.skill.achievement_collection(self.ctx, {"pageSize": 2})
+        last = await self.skill.achievement_collection(self.ctx, {"page": 999, "pageSize": 2})
+        self.assertEqual(first["pageCount"], 2)
+        self.assertEqual(last["page"], 1)
+        self.assertEqual([x["name"] for x in first["entries"] + last["entries"]],
+                         ["Voice Starter", "Found It", "Repeat", "Special"])
+        self.assertEqual(first["hiddenLockedCount"], last["hiddenLockedCount"])
+
+    async def test_actorless_foreign_target_and_invalid_inputs_are_denied(self):
+        before = deepcopy(self.storage.data)
+        for payload in ({"memberId": 8}, {"memberId": 7}, {"pageSize": 0}, {"pageSize": True},
+                        {"pageSize": 26}, {"page": -1}, {"page": True}, {"kind": "hidden"}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.achievement_collection(self.ctx, payload)
+        self.ctx.actor_id = None
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {})
+        self.ctx.actor_id = 7
+        async def bot_member(*, member_id):
+            return SimpleNamespace(id=member_id, is_bot=True)
+        self.ctx.discord.get_member = bot_member
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(self.storage.data, before)
+
+    async def test_distinct_actor_never_inherits_own_unlocks(self):
+        self.ctx.actor_id = 8
+        result = await self.skill.achievement_collection(self.ctx, {})
+        self.assertEqual(result["earnedCount"], 1)
+        self.assertEqual(result["hiddenLockedCount"], 1)
+        self.assertTrue(next(x for x in result["entries"] if x["name"] == "Hidden Secret")["unlocked"])
+        self.assertNotIn("Found It", repr(result))
+        self.assertNotIn("retired-private", repr(result))
+
+    def test_collection_kind_validation_does_not_change_legacy_default(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        normalized = validate_config(config)
+        self.assertNotIn("collectionKind", normalized["achievements"][0])
+        config["achievements"][0]["collectionKind"] = "invalid"
+        with self.assertRaises(ValueError):
+            validate_config(config)
+
+
+
+    async def test_filters_preserve_global_counts_and_never_reveal_hidden_category(self):
+        config = self.storage.data["config.v1"]
+        config["achievements"][0]["collectionCategory"] = "voice"
+        config["achievements"][1]["collectionCategory"] = "appreciation"
+        config["achievements"][2]["collectionCategory"] = "events"
+        before = deepcopy(self.storage.data)
+        base = await self.skill.achievement_collection(self.ctx, {})
+        for filt, category, names in (
+                ("unlocked", "all", ["Found It", "Repeat"]),
+                ("locked", "all", ["Voice Starter", "Special"]),
+                ("standard", "voice", ["Voice Starter"]),
+                ("hidden", "all", ["Found It"]),
+                ("special", "all", ["Special"]),
+                ("all", "appreciation", []),
+                ("hidden", "appreciation", []),
+                ("all", "general", ["Repeat", "Special"])):
+            with self.subTest(filter=filt, category=category):
+                result = await self.skill.achievement_collection(self.ctx,
+                    {"filter": filt, "category": category, "page": 99, "pageSize": 25})
+                self.assertEqual([x["name"] for x in result["entries"]], names)
+                self.assertEqual(result["matchingCount"], len(names))
+                self.assertEqual(result["page"], 0)
+                self.assertTrue(result["filtersSupported"])
+                self.assertEqual((result["filter"], result["category"]), (filt, category))
+                for key in ("visibleCount", "catalogCount", "hiddenLockedCount", "earnedCount",
+                            "unavailableCount"):
+                    self.assertEqual(result[key], base[key])
+                self.assertNotIn("Hidden Secret", repr(result))
+                self.assertNotIn("hidden-secret-id", repr(result))
+        self.assertEqual(self.storage.data, before)
+        # Locked hidden metadata changes must not affect any filtered result.
+        config["achievements"][1]["collectionCategory"] = "community"
+        a = await self.skill.achievement_collection(self.ctx, {"category": "appreciation"})
+        config["achievements"][1]["collectionCategory"] = "appreciation"
+        b = await self.skill.achievement_collection(self.ctx, {"category": "appreciation"})
+        self.assertEqual(a, b)
+
+    async def test_filter_validation_and_actor_binding(self):
+        for payload in ({"filter": "unknown"}, {"filter": None}, {"filter": []},
+                        {"category": "secret-category"}, {"category": True},
+                        {"filter": "all", "memberId": 8}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.achievement_collection(self.ctx, payload)
+        self.ctx.actor_id = None
+        with self.assertRaises(PermissionError):
+            await self.skill.achievement_collection(self.ctx, {"filter": "unlocked"})
+
+    def test_collection_category_optional_and_validated(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        self.assertNotIn("collectionCategory", validate_config(config)["achievements"][0])
+        config["achievements"][0]["collectionCategory"] = "appreciation"
+        self.assertEqual(validate_config(config)["achievements"][0]["collectionCategory"], "appreciation")
+        config["achievements"][0]["collectionCategory"] = "private-dynamic-category"
+        with self.assertRaises(ValueError):
+            validate_config(config)
+
+
+class AchievementUnlockMetadataTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.discord = FakeDiscord()
+        self.ctx = SimpleNamespace(storage=self.storage, discord=self.discord, audit=FakeAudit())
+        config = deepcopy(DEFAULT_CONFIG)
+        metric = {"type": "metric_at_least", "metric": "voiceMinutes", "threshold": 10}
+        signal = {"type": "external_signal", "provider": "test-provider", "signal": "test-signal"}
+        config["achievements"] = [
+            {"id": "metric-zero", "name": "Private Metric", "xp": 0, "condition": metric},
+            {"id": "metric-old", "name": "Existing Bonus", "xp": 2, "condition": metric},
+            {"id": "signal-zero", "name": "Private Signal", "xp": 0, "condition": signal,
+             "collectionKind": "hidden", "repeatable": True},
+            {"id": "old-legacy", "name": "Legacy", "xp": 1, "condition": signal},
+        ]
+        config["rewards"] = []
+        config["announcements"].update(enabled=True, channelId=123, achievement=True,
+                                       reward=False, levelUp=False, template="{achievement_name}")
+        self.storage.data = {"config.v1": config, "member.v1:7": {
+            "totalXp": 0, "achievements": ["old-legacy"]}}
+
+    async def read_collection(self):
+        actor_ctx = SimpleNamespace(storage=self.storage, discord=self.discord, actor_id=7)
+        return {r["name"]: r for r in (await self.skill.achievement_collection(actor_ctx, {}))["entries"]}
+
+    async def test_metric_first_unlocks_commit_with_original_bonus_and_no_zero_public_notice(self):
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "metric-receipt", "occurredAt": 1700000000}
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["awardedXp"], 5)
+        self.assertEqual(result["totalXp"], 7)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"],
+                         {"metric-zero": 1700000000, "metric-old": 1700000000})
+        self.assertEqual([x["content"] for x in self.discord.sent], ["Existing Bonus"])
+        rows = await self.read_collection()
+        self.assertEqual(rows["Private Metric"]["firstUnlockedAt"], 1700000000)
+        self.assertIsNone(rows["Legacy"]["firstUnlockedAt"])
+        await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"],
+                         {"metric-zero": 1700000000, "metric-old": 1700000000})
+        self.assertEqual(len(self.discord.sent), 1)
+
+    async def test_signal_repeat_zero_xp_preserves_date_and_does_not_send_public_announcement(self):
+        payload = {"memberId": 7, "provider": "test-provider", "signal": "test-signal",
+                   "dedupeKey": "signal-first", "occurredAt": 1700000000}
+        first = await self.skill.record_signal(self.ctx, payload)
+        self.assertEqual(first["totalXp"], 0)
+        self.assertTrue(any(x["id"] == "signal-zero" for x in first["unlockedAchievements"]))
+        self.assertEqual(self.discord.sent, [])
+        # Older member-normalizer writes cannot remove the separate metadata key.
+        old_writer_state = self.skill._normalize_member_state(await self.storage.get("member.v1:7"))
+        old_writer_state["leaderboardVisible"] = True
+        await self.storage.set("member.v1:7", old_writer_state)
+        await self.skill.record_signal(self.ctx, {**payload, "dedupeKey": "signal-second",
+                                                  "occurredAt": 1700000100})
+        await self.skill.record_signal(self.ctx, payload)
+        rows = await self.read_collection()
+        self.assertEqual(rows["Private Signal"]["firstUnlockedAt"], 1700000000)
+        self.assertEqual(rows["Private Signal"]["occurrences"], 2)
+        self.assertIsNone(rows["Legacy"]["firstUnlockedAt"])
+        self.assertEqual(self.storage.data["member.v1:7"]["sourceXp"], {})
+        self.assertEqual(self.discord.sent, [])
+
+    async def test_atomic_conflict_leaves_no_timestamp_receipt_or_xp_then_retries(self):
+        payload = {"memberId": 7, "source": "voice", "dedupeKey": "metric-receipt", "occurredAt": 1700000000}
+        before = deepcopy(self.storage.data)
+        transact = self.storage.transact
+        async def reject(**kwargs):
+            return False
+        self.storage.transact = reject
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(self.storage.data, before)
+        self.storage.transact = transact
+        result = await self.skill.record_activity(self.ctx, payload)
+        self.assertEqual(result["totalXp"], 7)
+        self.assertEqual(self.storage.data["achievement-unlocks.v1:7"]["metric-zero"], 1700000000)
+
+    def test_zero_xp_requires_explicit_integer_and_cannot_trigger_reward(self):
+        config = deepcopy(self.storage.data["config.v1"])
+        self.assertEqual(validate_config(config)["achievements"][0]["xp"], 0)
+        config["achievements"][0]["xp"] = False
+        with self.assertRaises(ValueError):
+            validate_config(config)
+        config["achievements"][0]["xp"] = 0
+        config["rewards"] = [{"id": "bad", "trigger": {"type": "achievement", "achievementId": "metric-zero"},
+                              "grants": [{"type": "xp_bonus", "xp": 1}]}]
+        with self.assertRaises(ValueError):
+            validate_config(config)
+
+
+class AppreciationXpTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=None,
+                                   discord=FakeDiscord(), audit=FakeAudit())
+        self.epoch = 1700000000
+        self.config = deepcopy(DEFAULT_CONFIG)
+        self.config["appreciationXp"] = {"enabled": True, "epoch": self.epoch}
+        self.storage.data["config.v1"] = self.config
+
+    def evidence(self, recipient=100, *, start=1700000000, accepted=1700003600):
+        from hashlib import sha256
+        occurrence = f"event:{start}"
+        ident = sha256(f"123:{occurrence}:7:{recipient}".encode()).hexdigest()
+        return {"receiptId": ident, "guildId": 123, "occurrenceId": occurrence,
+                "giverId": "7", "recipientId": str(recipient),
+                "acceptedAt": accepted, "epoch": self.epoch}
+
+    async def test_daily_cap_and_restart_replay_across_utc_days(self):
+        for i in range(20):
+            result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100+i))
+            self.assertEqual(result["awardedXp"], 5)
+        capped = self.evidence(120)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, capped))["reason"], "capped")
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        self.assertEqual(self.storage.data["member.v1:100"]["totalXp"], 0)
+        self.assertEqual(self.storage.data["member.v1:100"]["metrics"]["thanksReceived"], 1)
+        self.skill = ProgressionSkill()
+        next_day = self.evidence(100, start=1700086400, accepted=1700090000)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, next_day))["awardedXp"], 5)
+        result = await self.skill.record_appreciation_receipt(self.ctx, capped)
+        self.assertEqual((result["reason"], result["awardedXp"], result["originalAwardedXp"]),
+                         ("duplicate", 0, 0))
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 105)
+        self.assertEqual(self.storage.data["member.v1:7"]["sourceXp"]["sayThanks"], 105)
+
+    async def test_failed_transaction_does_not_consume_or_award(self):
+        evidence = self.evidence()
+        before = deepcopy(self.storage.data)
+        transact = self.storage.transact
+        async def reject(**kwargs):
+            return False
+        self.storage.transact = reject
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(self.storage.data, before)
+        self.storage.transact = transact
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["awardedXp"], 5)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["reason"], "duplicate")
+
+    async def test_parallel_recipients_at_cap_and_duplicate_retry(self):
+        for i in range(19):
+            await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100+i))
+        transact = self.storage.transact
+        waiting = 0
+        gate = asyncio.Event()
+        async def race(**kwargs):
+            nonlocal waiting
+            if "member.v1:7" not in kwargs["writes"]:
+                return await transact(**kwargs)
+            waiting += 1
+            if waiting == 2:
+                gate.set()
+            await gate.wait()
+            return await transact(**kwargs)
+        self.storage.transact = race
+        inputs = [self.evidence(119), self.evidence(120)]
+        results = await asyncio.gather(*(self.skill.record_appreciation_receipt(self.ctx, v)
+                                         for v in inputs), return_exceptions=True)
+        self.storage.transact = transact
+        self.assertEqual(sum(isinstance(v, ManagementConflictError) for v in results), 1)
+        for v in inputs:
+            await self.skill.record_appreciation_receipt(self.ctx, v)
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 100)
+        for v in inputs:
+            self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, v))["reason"], "duplicate")
+
+    async def test_disabled_default_epoch_and_invalid_evidence_fail_closed(self):
+        evidence = self.evidence()
+        self.storage.data["config.v1"] = deepcopy(DEFAULT_CONFIG)
+        before = deepcopy(self.storage.data)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, evidence))["reason"], "disabled")
+        self.assertEqual(self.storage.data, before)
+        for invalid in ({**evidence, "guildId": 456}, {**evidence, "receiptId": "bad"},
+                        {**evidence, "recipientId": "7"}, {**evidence, "epoch": self.epoch+1}):
+            with self.assertRaises((PermissionError, ValueError)):
+                await self.skill.record_appreciation_receipt(self.ctx, invalid)
+        self.ctx.actor_id = 7
+        with self.assertRaises(PermissionError):
+            await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(self.storage.data, before)
+
+    async def test_configurable_partial_cap_and_other_source_unchanged(self):
+        self.config["appreciationXp"].update(xp=7, dailyCap=10)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(100)))["awardedXp"], 7)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101)))["awardedXp"], 3)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence(102)))["awardedXp"], 0)
+        self.assertEqual(validate_config(self.config)["xpSources"]["voice"]["dailyCap"], 180)
+        for invalid in ({"enabled": True}, {"xp": True}, {"dailyCap": 0}):
+            config = deepcopy(DEFAULT_CONFIG)
+            config["appreciationXp"] = invalid
+            with self.assertRaises(ValueError):
+                validate_config(config)
+
+
+    async def test_thanks_advances_existing_level_and_reward_without_receiver_xp(self):
+        self.storage.data["member.v1:7"] = {"totalXp": 120, "sourceXp": {"voice": 120},
+                                           "achievements": ["legacy"], "leaderboardVisible": True}
+        self.config["rewards"] = [{
+            "id": "level-two", "name": "Level two",
+            "trigger": {"type": "level", "level": 2},
+            "grants": [{"type": "role", "roleId": 123}, {"type": "badge", "badgeId": "level-two"},
+                       {"type": "xp_bonus", "xp": 10}], "enabled": True,
+        }]
+        result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual((result["awardedXp"], result["totalXp"], result["level"]), (5, 135, 2))
+        self.assertEqual(result["pendingRewardIds"], ())
+        self.assertEqual(len(result["rewardEvents"]), 1)
+        state = self.storage.data["member.v1:7"]
+        self.assertEqual(state["sourceXp"], {"voice": 120, "sayThanks": 5, "reward": 10})
+        self.assertEqual(state["achievements"], ["legacy"])
+        self.assertTrue(state["leaderboardVisible"])
+        self.assertEqual(state["badges"], ["level-two"])
+        self.assertEqual(state["ownedRoleGrants"], ["level-two:123"])
+        self.assertEqual(state["claimedRewards"], ["level-two"])
+        self.assertEqual(self.storage.data["member.v1:100"]["totalXp"], 0)
+        self.assertEqual(self.ctx.audit.calls, [{"action": "progression.xp.awarded",
+            "target": "7", "metadata": {"source": "sayThanks", "xp": 5}}])
+        duplicate = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual((duplicate["reason"], duplicate["totalXp"]), ("duplicate", 135))
+        self.assertEqual(len(self.ctx.audit.calls), 1)
+        self.assertEqual(duplicate["rewardEvents"], ())
+
+    async def test_capped_receipt_does_not_evaluate_new_reward_policy(self):
+        self.config["appreciationXp"]["dailyCap"] = 5
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.config["rewards"] = [{
+            "id": "new-role", "name": "New role", "trigger": {"type": "xp", "xp": 1},
+            "grants": [{"type": "role", "roleId": 123}], "enabled": True,
+        }]
+        capped = await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101))
+        self.assertEqual(capped["reason"], "capped")
+        self.assertEqual(capped["rewardEvents"], ())
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        await self.skill.record_appreciation_receipt(self.ctx, self.evidence(101))
+        self.assertEqual(self.ctx.discord.roles, set())
+        self.assertEqual(self.storage.data["member.v1:7"]["claimedRewards"], [])
+
+    async def test_lost_role_response_recovers_intent_without_double_credit(self):
+        self.config["rewards"] = [{
+            "id": "role-retry", "name": "Role retry", "trigger": {"type": "xp", "xp": 5},
+            "grants": [{"type": "role", "roleId": 123}], "enabled": True,
+        }]
+        grant = self.ctx.discord.grant_role
+        async def lost(**kwargs):
+            await grant(**kwargs)
+            raise TimeoutError("Lost role result")
+        self.ctx.discord.grant_role = lost
+        evidence = self.evidence()
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1700003700):
+            first = await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual(first["awardedXp"], 5)
+        self.assertEqual(first["pendingRewardIds"], ("role-retry",))
+        self.ctx.discord.grant_role = grant
+        self.skill = ProgressionSkill()
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1700004000):
+            replay = await self.skill.record_appreciation_receipt(self.ctx, evidence)
+        self.assertEqual((replay["reason"], replay["awardedXp"], replay["totalXp"]), ("duplicate", 0, 5))
+        self.assertEqual(replay["pendingRewardIds"], ())
+        self.assertFalse(replay["rewardEvents"][0]["grants"][0]["owned"])
+        self.assertEqual(self.storage.data["member.v1:7"]["ownedRoleGrants"], [])
+        self.assertEqual(self.storage.data["member.v1:7"]["claimedRewards"], ["role-retry"])
+
+
+class AppreciationSetupAndAchievementTests(unittest.IsolatedAsyncioTestCase):
+    """#511 R3/R4: registered trusted contracts, counters and private unlocks."""
+
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.storage.data["config.v1"] = deepcopy(DEFAULT_CONFIG)
+        self.ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=None,
+                                   discord=FakeDiscord(), audit=FakeAudit())
+        self.epoch = 1700000000
+
+    def evidence(self, giver=7, recipient=100, *, start=1700000000, accepted=1700003600):
+        from hashlib import sha256
+        occurrence = f"event:{start}"
+        ident = sha256(f"123:{occurrence}:{giver}:{recipient}".encode()).hexdigest()
+        return {"receiptId": ident, "guildId": 123, "occurrenceId": occurrence,
+                "giverId": str(giver), "recipientId": str(recipient),
+                "acceptedAt": accepted, "epoch": self.epoch}
+
+    async def test_contracts_are_registered(self):
+        exposed = {}
+        ctx = SimpleNamespace(management=SimpleNamespace(expose=lambda cid, h: exposed.setdefault(cid, h)))
+        await self.skill.register(ctx)
+        self.assertIn("progression.appreciation-award.v1", exposed)
+        self.assertIn("progression.appreciation-setup.v1", exposed)
+
+    async def test_setup_is_trusted_idempotent_and_keeps_history_when_disabled(self):
+        self.ctx.actor_id = 7
+        with self.assertRaises(PermissionError):
+            await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        self.ctx.actor_id = None
+        result = await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        self.assertEqual(result["appreciationXp"], {"enabled": True, "epoch": self.epoch, "xp": 5, "dailyCap": 100})
+        config = self.storage.data["config.v1"]
+        ids = [item["id"] for item in config["achievements"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("thank-you", ids)
+        self.assertTrue(all(item["xp"] == 0 for item in config["achievements"]
+                            if item.get("collectionCategory") == "appreciation"))
+        again = await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        self.assertEqual(len(self.storage.data["config.v1"]["achievements"]), len(ids))
+        self.assertEqual(again["revision"], result["revision"] + 1)
+        off = await self.skill.appreciation_setup(self.ctx, {"enabled": False})
+        self.assertEqual(off["appreciationXp"]["epoch"], self.epoch)
+        self.assertFalse(off["appreciationXp"]["enabled"])
+        self.assertEqual(len(self.storage.data["config.v1"]["achievements"]), len(ids))
+        with self.assertRaises(ValueError):
+            await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": None})
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch,
+                                                           "expectedRevision": 1})
+
+    async def test_recipient_and_giver_unlock_private_achievements_without_recipient_xp(self):
+        await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        first = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual(first["reason"], "awarded")
+        self.assertEqual([(u["memberId"], u["id"]) for u in first["unlockedAchievements"]],
+                         [(100, "thank-you")])
+        recipient = self.storage.data["member.v1:100"]
+        self.assertEqual(recipient["totalXp"], 0)
+        self.assertEqual(recipient["achievements"], ["thank-you"])
+        self.assertIn("thank-you", self.storage.data["achievement-unlocks.v1:100"])
+        # Repeated thanks between the same pair in another session counts in
+        # totals but not in distinct counts.
+        await self.skill.record_appreciation_receipt(
+            self.ctx, self.evidence(start=1700090000, accepted=1700093600))
+        for giver in range(8, 12):
+            await self.skill.record_appreciation_receipt(self.ctx, self.evidence(giver=giver))
+        recipient = self.storage.data["member.v1:100"]
+        self.assertEqual(recipient["metrics"]["thanksReceived"], 6)
+        self.assertEqual(recipient["metrics"]["thanksDistinctGivers"], 5)
+        self.assertIn("helping-hand", recipient["achievements"])
+        giver = self.storage.data["member.v1:7"]
+        self.assertEqual((giver["metrics"]["thanksGiven"], giver["metrics"]["thanksDistinctRecipients"]), (2, 1))
+        self.assertEqual(giver["totalXp"], 10)
+        # Zero-XP collection unlocks never post a public announcement.
+        self.assertEqual(self.ctx.discord.sent, [])
+
+    async def test_partial_failure_retries_giver_without_double_counting_recipient(self):
+        await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        transact = self.storage.transact
+        async def fail_giver(**kwargs):
+            if "member.v1:7" in kwargs["writes"]:
+                return False
+            return await transact(**kwargs)
+        self.storage.transact = fail_giver
+        with self.assertRaises(ManagementConflictError):
+            await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.storage.transact = transact
+        result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual(result["awardedXp"], 5)
+        self.assertEqual(self.storage.data["member.v1:100"]["metrics"]["thanksReceived"], 1)
+        self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, self.evidence()))["reason"], "duplicate")
+        self.assertEqual(self.storage.data["member.v1:100"]["metrics"]["thanksReceived"], 1)
+
+    async def test_zero_xp_policy_records_counters_only(self):
+        await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch, "xp": 0})
+        result = await self.skill.record_appreciation_receipt(self.ctx, self.evidence())
+        self.assertEqual((result["reason"], result["awardedXp"]), ("recorded", 0))
+        self.assertEqual(self.storage.data["member.v1:7"]["metrics"]["thanksGiven"], 1)
+
+    async def test_collection_shows_appreciation_category_and_hides_hidden(self):
+        await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=100, discord=FakeDiscord(),
+                              audit=FakeAudit())
+        page = await self.skill.achievement_collection(ctx, {"category": "appreciation", "pageSize": 25})
+        names = [row["name"] for row in page["entries"]]
+        self.assertIn("Thank You", names)
+        self.assertNotIn("Unsung Hero", names)
+        self.assertEqual(page["hiddenLockedCount"], 1)

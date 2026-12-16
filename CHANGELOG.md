@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — Say Thanks and achievement collection (GamerHQ #511 R2–R4)
+
+- New actor-bound read-only `progression.achievement-collection.v1`: private My Achievements pages with filters (all, unlocked, locked, standard, hidden, special) and categories; locked hidden entries are counted, never shown.
+- Achievement unlock dates are stored atomically in `achievement-unlocks.v1:<member>` (legacy unlocks show no date).
+- Explicit `xp: 0` achievements are allowed for the private collection; they never trigger a public announcement or extra reward.
+- New trusted Host-only `progression.appreciation-award.v1`: consumes a committed Event Manager Say Thanks receipt. Giver gets the configured XP (default 5, 100 per UTC day); recipient gets no XP. Both sides get counters (`thanksGiven`, `thanksReceived`, `thanksDistinctRecipients`, `thanksDistinctGivers`) usable in `metric_at_least` achievements. Recipient and giver are committed separately and idempotently, so a retry after a partial failure never double counts.
+- New trusted Host-only `progression.appreciation-setup.v1`: turns Say Thanks on/off with an explicit epoch and adds the eight private Appreciation achievements once. Turning it off keeps all history.
+- Both new contracts reject any call with an actor; the Host must deny them on the Web transport.
+- Existing XP sources, storage keys, capabilities and Runtime API 1 are unchanged.
+
 ## 0.3.0 — Unreleased Phase 5 candidate
 
 - Fix real unsigned 64-bit resource IDs; keep XP quantity bounds.

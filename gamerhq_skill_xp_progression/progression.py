@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 import time
 import uuid
 from typing import Any, Mapping
@@ -25,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.3.0"
+SKILL_VERSION = "0.4.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -36,6 +37,7 @@ MAX_LEADERBOARD_MEMBER_LOOKUPS = 100
 
 CONFIG_KEY = "config.v1"
 MEMBER_KEY_PREFIX = "member.v1:"
+ACHIEVEMENT_UNLOCK_KEY_PREFIX = "achievement-unlocks.v1:"
 
 STATUS_API = "progression.status.v1"
 GET_CONFIG_API = "progression.get-config.v1"
@@ -45,6 +47,11 @@ PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
+ACHIEVEMENT_COLLECTION_API = "progression.achievement-collection.v1"
+COLLECTION_FILTERS = ("all", "unlocked", "locked", "standard", "hidden", "special")
+COLLECTION_CATEGORIES = ("general", "voice", "events", "community", "appreciation")
+APPRECIATION_AWARD_API = "progression.appreciation-award.v1"
+APPRECIATION_SETUP_API = "progression.appreciation-setup.v1"
 LEADERBOARD_API = "progression.leaderboard.v1"
 LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
@@ -57,6 +64,9 @@ PROGRESSION_MANAGEMENT_APIS = (
     RECORD_ACTIVITY_API,
     RECORD_SIGNAL_API,
     MEMBER_STATUS_API,
+    ACHIEVEMENT_COLLECTION_API,
+    APPRECIATION_AWARD_API,
+    APPRECIATION_SETUP_API,
     LEADERBOARD_API,
     LEADERBOARD_VISIBILITY_API,
 )
@@ -298,6 +308,30 @@ DEFAULT_CONFIG = {
 }
 
 
+APPRECIATION_METRICS = ("thanksGiven", "thanksReceived", "thanksDistinctRecipients", "thanksDistinctGivers")
+
+
+def _appreciation_achievement(ident, name, emoji, description, metric, threshold, kind="standard"):
+    return {"id": ident, "name": name, "emoji": emoji, "description": description, "xp": 0,
+            "enabled": True, "repeatable": False, "collectionKind": kind,
+            "collectionCategory": "appreciation",
+            "condition": {"type": "metric_at_least", "metric": metric, "threshold": threshold}}
+
+
+# #511 R4 drafts: private zero-XP collection entries, no public announcement,
+# no role or extra XP. Added to a guild only by the explicit setup contract.
+APPRECIATION_ACHIEVEMENTS = (
+    _appreciation_achievement("thank-you", "Thank You", "💌", "Receive your first thanks.", "thanksReceived", 1),
+    _appreciation_achievement("much-appreciated", "Much Appreciated", "💖", "Receive 10 thanks.", "thanksReceived", 10),
+    _appreciation_achievement("community-favorite", "Community Favorite", "🌟", "Receive 100 thanks.", "thanksReceived", 100),
+    _appreciation_achievement("helping-hand", "Helping Hand", "🤲", "Be thanked by 5 different members.", "thanksDistinctGivers", 5),
+    _appreciation_achievement("community-hero", "Community Hero", "🦸", "Be thanked by 25 different members.", "thanksDistinctGivers", 25),
+    _appreciation_achievement("grateful-gamer", "Grateful Gamer", "🙏", "Say thanks 10 times.", "thanksGiven", 10),
+    _appreciation_achievement("social-butterfly", "Social Butterfly", "🦋", "Thank 25 different members.", "thanksDistinctRecipients", 25),
+    _appreciation_achievement("unsung-hero", "Unsung Hero", "🕯️", "Be thanked by 50 different members.", "thanksDistinctGivers", 50, kind="hidden"),
+)
+
+
 def xp_to_next(level: int, curve: Mapping[str, Any] | None = None) -> int:
     curve = curve or DEFAULT_CONFIG["levelCurve"]
     if level < 1:
@@ -401,6 +435,24 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         sources[key] = item
     config["xpSources"] = sources
 
+    # Separate internal policy, intentionally absent on old/default guilds.
+    # No generic activity-source registration or UI activation in this slice.
+    if "appreciationXp" in config:
+        raw = config["appreciationXp"]
+        if not isinstance(raw, Mapping) or set(raw) - {"enabled", "epoch", "xp", "dailyCap"}:
+            raise ValueError("Invalid appreciation XP policy.")
+        enabled = raw.get("enabled", False)
+        epoch = raw.get("epoch")
+        xp, cap = raw.get("xp", 5), raw.get("dailyCap", 100)
+        if (type(enabled) is not bool
+                or (epoch is not None and (type(epoch) is not int or not 0 < epoch <= 4_102_444_800))
+                or (enabled and epoch is None)
+                or type(xp) is not int or not 0 <= xp <= 1_000_000
+                or type(cap) is not int or not 1 <= cap <= 1_000_000):
+            raise ValueError("Invalid appreciation XP policy.")
+        config["appreciationXp"] = {"enabled": enabled, "epoch": epoch, "xp": xp, "dailyCap": cap}
+
+
     achievements = []
     seen = set()
     for raw in config.get("achievements", ()):
@@ -417,7 +469,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("achievement name is required")
         item["emoji"] = str(item.get("emoji", ""))[:16]
         item["description"] = str(item.get("description", "")).strip()[:300]
-        item["xp"] = _positive_int(item.get("xp", 1), f"achievement {achievement_id} xp")
+        if "collectionKind" in item and item["collectionKind"] not in ("standard", "hidden", "special"):
+            raise ValueError("Achievement collectionKind must be standard, hidden or special.")
+        if "collectionCategory" in item and item["collectionCategory"] not in COLLECTION_CATEGORIES:
+            raise ValueError("Unknown achievement collection category.")
+        raw_xp = item.get("xp", 1)
+        item["xp"] = _positive_int(raw_xp, f"achievement {achievement_id} xp", minimum=0)
+        if item["xp"] == 0 and type(raw_xp) is not int:
+            raise ValueError("A zero-XP achievement requires explicit integer 0.")
         item["enabled"] = bool(item.get("enabled", True))
         item["repeatable"] = bool(item.get("repeatable", False))
         condition = item.get("condition")
@@ -430,7 +489,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             condition_type = str(condition.get("type", "")).strip()
             if condition_type == "metric_at_least":
                 metric = str(condition.get("metric", "")).strip()
-                allowed_metrics = {"voiceMinutes", "lfgParticipations", "eventsHosted"}
+                allowed_metrics = {"voiceMinutes", "lfgParticipations", "eventsHosted", *APPRECIATION_METRICS}
                 if metric not in allowed_metrics:
                     raise ValueError(f"achievement {achievement_id} references an unsupported metric")
                 condition["type"] = condition_type
@@ -468,6 +527,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             )
         achievements.append(item)
     config["achievements"] = achievements
+    zero_xp_ids = {item["id"] for item in achievements if item["xp"] == 0}
 
     rewards = []
     reward_ids = set()
@@ -492,6 +552,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             achievement_id = str(trigger.get("achievementId", "")).strip().lower()
             if achievement_id not in seen:
                 raise ValueError(f"reward {reward_id} references an unknown achievement")
+            if achievement_id in zero_xp_ids:
+                raise ValueError("Zero-XP collection achievements cannot trigger additional rewards.")
             trigger["achievementId"] = achievement_id
         item["trigger"] = trigger
 
@@ -582,6 +644,9 @@ class ProgressionSkill:
         ctx.management.expose(RECORD_ACTIVITY_API, self.record_activity)
         ctx.management.expose(RECORD_SIGNAL_API, self.record_signal)
         ctx.management.expose(MEMBER_STATUS_API, self.member_status)
+        ctx.management.expose(ACHIEVEMENT_COLLECTION_API, self.achievement_collection)
+        ctx.management.expose(APPRECIATION_AWARD_API, self.record_appreciation_receipt)
+        ctx.management.expose(APPRECIATION_SETUP_API, self.appreciation_setup)
         ctx.management.expose(LEADERBOARD_API, self.leaderboard)
         ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
 
@@ -720,6 +785,77 @@ class ProgressionSkill:
             "leaderboardVisible": state["leaderboardVisible"],
         }
 
+    async def achievement_collection(self, ctx, payload) -> Mapping[str, Any]:
+        """Private, read-only projection of authoritative achievement definitions and progress."""
+        actor = await self._current_actor(ctx)
+        if not isinstance(payload, Mapping) or set(payload) - {"page", "pageSize", "filter", "category"}:
+            raise ValueError("Only page, pageSize, filter and category may be selected.")
+        selected_filter = payload.get("filter", "all")
+        category = payload.get("category", "all")
+        if selected_filter not in COLLECTION_FILTERS or category not in ("all", *COLLECTION_CATEGORIES):
+            raise ValueError("Invalid achievement collection filter.")
+        page, page_size = payload.get("page", 0), payload.get("pageSize", 6)
+        if type(page) is not int or page < 0 or type(page_size) is not int or not 1 <= page_size <= 25:
+            raise ValueError("Invalid achievement collection page.")
+
+        config = await self._config(ctx)
+        state = await self._member_state(ctx, actor)
+        dates = await ctx.storage.get(ACHIEVEMENT_UNLOCK_KEY_PREFIX + str(actor))
+        dates = dates if isinstance(dates, Mapping) else {}
+        owned = set(state["achievements"])
+        defined = set()
+        rows = []
+        hidden_locked = 0
+        for item in config["achievements"]:
+            ident = item["id"]
+            defined.add(ident)
+            unlocked = ident in owned
+            if not unlocked and not item["enabled"]:
+                continue
+            kind = item.get("collectionKind", "standard")
+            # Locked hidden rows are counted only; no row, order, filters or raw identifiers.
+            if not unlocked and kind == "hidden":
+                hidden_locked += 1
+                continue
+            occurrences = int(state["achievementCounts"].get(ident, 0))
+            progress = None
+            condition = item.get("condition")
+            if condition and condition["type"] == "metric_at_least" and (item["repeatable"] or not unlocked):
+                repeatable = item["repeatable"]
+                totals = state["rewardMetrics"] if repeatable else state["metrics"]
+                target = int(condition["threshold"])
+                if repeatable:
+                    target += max(0, occurrences) * int(condition["repeatEvery"])
+                progress = {"current": max(0, min(target, int(totals.get(condition["metric"], 0)))),
+                            "target": target}
+            date = dates.get(ident) if unlocked else None
+            if type(date) is not int or not 0 < date <= 4_102_444_800:
+                date = None
+            rows.append({"name": item["name"], "emoji": item.get("emoji", ""),
+                         "description": item.get("description", ""), "kind": kind,
+                         "category": item.get("collectionCategory", "general"),
+                         "unlocked": unlocked, "occurrences": max(1, occurrences) if unlocked else 0,
+                         "progress": progress, "firstUnlockedAt": date})
+        if await self._config(ctx) != config:
+            raise ManagementConflictError("Achievement collection changed. Refresh it.")
+        # Always redact before filtering. Global counts never depend on a
+        # requested category/kind; matchingCount covers only visible rows.
+        matching = [row for row in rows
+                    if (category == "all" or row["category"] == category)
+                    and (selected_filter == "all"
+                         or (selected_filter == "unlocked" and row["unlocked"])
+                         or (selected_filter == "locked" and not row["unlocked"])
+                         or selected_filter == row["kind"])]
+        pages = max(1, (len(matching) + page_size - 1) // page_size)
+        page = min(page, pages - 1)
+        return {"entries": tuple(matching[page * page_size:(page + 1) * page_size]),
+                "page": page, "pageSize": page_size, "pageCount": pages,
+                "visibleCount": len(rows), "catalogCount": len(rows) + hidden_locked,
+                "hiddenLockedCount": hidden_locked, "earnedCount": len(owned),
+                "unavailableCount": len(owned - defined),
+                "filtersSupported": True, "filter": selected_filter, "category": category,
+                "matchingCount": len(matching)}
+
     async def leaderboard_visibility(self, ctx, payload):
         actor = await self._current_actor(ctx)
         if "memberId" in payload and _discord_id(payload["memberId"], "memberId") != actor:
@@ -813,10 +949,14 @@ class ProgressionSkill:
             return None
         return f"receipt.v1:{member_id}:{category}:{sha256(dedupe_key.encode()).hexdigest()}"
 
-    async def _commit(self, ctx, member_id, raw_member, raw_config, state, *, receipt=None, daily=None):
+    async def _commit(self, ctx, member_id, raw_member, raw_config, state, *, receipt=None, daily=None,
+                      unlocked_at=None, extra=None):
         key = MEMBER_KEY_PREFIX + str(member_id)
         checks = {key: raw_member, CONFIG_KEY: raw_config}
         writes = {key: state}
+        for extra_key, (before, after) in (extra or {}).items():
+            checks[extra_key] = before
+            writes[extra_key] = after
         if receipt is not None:
             receipt_key, value = receipt
             checks[receipt_key] = None
@@ -825,6 +965,19 @@ class ProgressionSkill:
             day_key, before, after = daily
             checks[day_key] = before
             writes[day_key] = after
+        if unlocked_at is not None:
+            old_owned = set(self._normalize_member_state(raw_member)["achievements"])
+            new_owned = set(state["achievements"]) - old_owned
+            if new_owned:
+                metadata_key = ACHIEVEMENT_UNLOCK_KEY_PREFIX + str(member_id)
+                raw_metadata = await ctx.storage.get(metadata_key)
+                if raw_metadata is not None and not isinstance(raw_metadata, Mapping):
+                    raise ValueError("Achievement unlock metadata is invalid.")
+                metadata = dict(raw_metadata or {})
+                for ident in sorted(new_owned):
+                    metadata.setdefault(ident, unlocked_at)
+                checks[metadata_key] = raw_metadata
+                writes[metadata_key] = metadata
         if not await ctx.storage.transact(checks=checks, writes=writes):
             raise ManagementConflictError("Progression state changed. Retry the same observation.")
 
@@ -946,6 +1099,234 @@ class ProgressionSkill:
                     break
         return events
 
+    @staticmethod
+    def _unlock_metric_achievements(config, state):
+        """Shared metric evaluation for activity and appreciation receipts."""
+        unlocked = []
+        owned = set(state["achievements"])
+        for achievement in config["achievements"]:
+            if not achievement.get("enabled"):
+                continue
+            achievement_id = achievement["id"]
+            condition = achievement.get("condition")
+            if not condition or condition["type"] != "metric_at_least":
+                continue
+
+            metric_totals = state["rewardMetrics"] if achievement.get("repeatable") else state["metrics"]
+            metric_value = int(metric_totals.get(condition["metric"], 0))
+            threshold = int(condition["threshold"])
+            if metric_value < threshold:
+                continue
+
+            previous_count = int(state["achievementCounts"].get(achievement_id, 0))
+            repeatable = bool(achievement.get("repeatable"))
+            if repeatable:
+                repeat_every = int(condition["repeatEvery"])
+                eligible_count = 1 + (metric_value - threshold) // repeat_every
+                pending = max(0, eligible_count - previous_count)
+                occurrence_count = min(pending, MAX_REPEAT_AWARDS_PER_CALL)
+                if occurrence_count <= 0:
+                    continue
+            else:
+                if achievement_id in owned:
+                    continue
+                occurrence_count = 1
+
+            if achievement_id not in owned:
+                owned.add(achievement_id)
+                state["achievements"].append(achievement_id)
+
+            new_count = previous_count + occurrence_count
+            state["achievementCounts"][achievement_id] = new_count
+            bonus = int(achievement["xp"]) * occurrence_count
+            if bonus:
+                state["totalXp"] += bonus
+                state["sourceXp"]["achievement"] = int(
+                    state["sourceXp"].get("achievement", 0)
+                ) + bonus
+            unlocked.append({
+                "id": achievement_id,
+                "name": achievement["name"],
+                "emoji": achievement.get("emoji", ""),
+                "xp": bonus,
+                "occurrences": occurrence_count,
+                "totalOccurrences": new_count,
+            })
+        return unlocked
+
+    async def appreciation_setup(self, ctx, payload) -> Mapping[str, Any]:
+        """Trusted Host-only Say Thanks switch (#511 R3/R4).
+
+        Enabling sets an explicit epoch and the giver XP policy and adds the
+        missing private Appreciation achievements once. Disabling keeps the
+        catalogue and all earned history; only new receipts stop counting.
+        """
+        self._trusted_observation(ctx)
+        if not isinstance(payload, Mapping) or set(payload) - {"enabled", "epoch", "xp", "dailyCap", "expectedRevision"}:
+            raise ValueError("Invalid appreciation setup.")
+        enabled = payload.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("Invalid appreciation setup.")
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        current = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        expected = payload.get("expectedRevision")
+        if expected is not None and expected != current["revision"]:
+            raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
+        config = deepcopy(current)
+        previous = dict(current.get("appreciationXp") or {})
+        policy = {"enabled": enabled,
+                  "epoch": payload.get("epoch", previous.get("epoch")),
+                  "xp": payload.get("xp", previous.get("xp", 5)),
+                  "dailyCap": payload.get("dailyCap", previous.get("dailyCap", 100))}
+        config["appreciationXp"] = policy
+        if enabled:
+            known = {item["id"] for item in config["achievements"]}
+            config["achievements"].extend(deepcopy(item) for item in APPRECIATION_ACHIEVEMENTS
+                                          if item["id"] not in known)
+        config = validate_config(config)
+        config["revision"] = int(current["revision"]) + 1
+        if not await ctx.storage.compare_and_set(CONFIG_KEY, raw_config, config):
+            raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
+        await ctx.audit.write(action="progression.appreciation.updated", target="progression",
+                              metadata={"enabled": enabled, "xp": config["appreciationXp"]["xp"]})
+        return {"appreciationXp": config["appreciationXp"], "revision": config["revision"]}
+
+    @staticmethod
+    def _count_thanks(state, metric, *, distinct_metric=None):
+        for totals in (state["metrics"], state["rewardMetrics"]):
+            totals[metric] = int(totals.get(metric, 0)) + 1
+            if distinct_metric:
+                totals[distinct_metric] = int(totals.get(distinct_metric, 0)) + 1
+
+    async def _appreciation_recipient(self, ctx, config, raw_config, giver, recipient, ident, occurred):
+        """Recipient side: counters and private achievements only, never XP."""
+        key = self._receipt_key(recipient, "appreciation-received", ident)
+        if await ctx.storage.get(key) is not None:
+            return []
+        raw_member = await ctx.storage.get(MEMBER_KEY_PREFIX + str(recipient))
+        state = self._normalize_member_state(raw_member)
+        pair_key = f"thanks-from.v1:{recipient}:{giver}"
+        pair = await ctx.storage.get(pair_key)
+        self._count_thanks(state, "thanksReceived",
+                           distinct_metric="thanksDistinctGivers" if pair is None else None)
+        unlocked = self._unlock_metric_achievements(config, state)
+        reward_events = self._prepare_rewards(config, state)
+        await self._commit(ctx, recipient, raw_member, raw_config, state,
+                           receipt=(key, {"receiptId": ident, "giverId": str(giver)}),
+                           unlocked_at=occurred,
+                           extra={pair_key: (pair, pair or {"since": occurred})})
+        reward_events.extend(await self._settle_role_rewards(ctx, recipient))
+        for achievement in unlocked:
+            await ctx.audit.write(action="progression.achievement.unlocked", target=str(recipient),
+                                  metadata={"achievement": achievement["id"], "xp": achievement["xp"]})
+        return [{"memberId": recipient, **item} for item in unlocked]
+
+    async def record_appreciation_receipt(self, ctx, evidence):
+        """Trusted Host-only Say Thanks receipt consumption (#511 R3/R4).
+
+        The trusted Host obtains committed evidence from Event Manager, binds
+        the tenant and forwards it unchanged; never call with user payloads.
+        Giver XP uses the same member/day/receipt CAS as ordinary XP, so both
+        awards and cap results are terminal. Recipients get counters and
+        private achievements, never XP.
+        """
+        self._trusted_observation(ctx)
+        if not isinstance(evidence, Mapping) or set(evidence) != {
+            "receiptId", "guildId", "occurrenceId", "giverId", "recipientId",
+            "acceptedAt", "epoch"
+        }:
+            raise ValueError("Invalid appreciation evidence.")
+        guild = getattr(ctx, "guild_id", None)
+        if (type(guild) is not int or not 0 < guild < 2**64
+                or type(evidence["guildId"]) is not int or guild != evidence["guildId"]):
+            raise PermissionError("Trusted matching guild scope required.")
+        giver = _discord_id(evidence["giverId"], "giverId")
+        recipient = _discord_id(evidence["recipientId"], "recipientId")
+        if (str(giver) != evidence["giverId"] or str(recipient) != evidence["recipientId"]
+                or giver == recipient):
+            raise ValueError("Invalid appreciation participants.")
+        occurrence = evidence["occurrenceId"]
+        if not isinstance(occurrence, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}:[1-9][0-9]{0,18}", occurrence):
+            raise ValueError("Invalid occurrence identity.")
+        occurred = evidence["acceptedAt"]
+        epoch = evidence["epoch"]
+        if (type(occurred) is not int or type(epoch) is not int
+                or not 0 < epoch <= int(occurrence.rsplit(":", 1)[1]) <= occurred
+                or occurred > min(4_102_444_800, int(datetime.now(timezone.utc).timestamp()) + 60)):
+            raise ValueError("Invalid appreciation acceptance or epoch.")
+        ident = sha256(f"{guild}:{occurrence}:{giver}:{recipient}".encode()).hexdigest()
+        if evidence["receiptId"] != ident:
+            raise ValueError("Invalid appreciation receipt identity.")
+        key = self._receipt_key(giver, "appreciation", ident)
+        previous = await ctx.storage.get(key)
+        if previous is not None:
+            if previous.get("evidence") != dict(evidence):
+                raise ManagementConflictError("Appreciation receipt evidence changed.")
+            # A lost response must not lose already committed role intent.
+            recovered = await self._settle_role_rewards(ctx, giver)
+            current = await self._member_state(ctx, giver)
+            return {"receiptId": ident, "memberId": giver, "awardedXp": 0,
+                    "reason": "duplicate", "originalAwardedXp": previous["awardedXp"],
+                    "totalXp": current["totalXp"], "rewardEvents": tuple(recovered),
+                    "unlockedAchievements": (),
+                    "pendingRewardIds": tuple(sorted(current["pendingRewards"]))}
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        config = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        policy = config.get("appreciationXp", {})
+        if not policy.get("enabled") or policy.get("epoch") != epoch:
+            # No receipt written: not an acknowledgeable terminal result.
+            return {"receiptId": ident, "memberId": giver, "awardedXp": 0, "reason": "disabled"}
+        # Recipient first: a retry after a partial failure finds the recipient
+        # receipt and continues with the giver; the giver receipt is terminal.
+        unlocked = await self._appreciation_recipient(ctx, config, raw_config, giver, recipient,
+                                                      ident, occurred)
+        raw_member = await ctx.storage.get(MEMBER_KEY_PREFIX + str(giver))
+        state = self._normalize_member_state(raw_member)
+        day = datetime.fromtimestamp(occurred, tz=timezone.utc).date().isoformat()
+        day_key = f"daily.v1:{giver}:{day}"
+        raw_day = await ctx.storage.get(day_key)
+        daily = dict(raw_day if raw_day is not None else state["dailyXp"].get(day) or {})
+        already = int(daily.get("sayThanks", 0))
+        awarded = max(0, min(policy["xp"], policy["dailyCap"] - already))
+        if awarded:
+            state["totalXp"] += awarded
+            state["sourceXp"]["sayThanks"] = int(state["sourceXp"].get("sayThanks", 0)) + awarded
+            daily["sayThanks"] = already + awarded
+            if day >= max(state["dailyXp"], default=""):
+                state["dailyXp"] = {day: daily}
+        pair_key = f"thanks-to.v1:{giver}:{recipient}"
+        pair = await ctx.storage.get(pair_key)
+        self._count_thanks(state, "thanksGiven",
+                           distinct_metric="thanksDistinctRecipients" if pair is None else None)
+        giver_unlocked = self._unlock_metric_achievements(config, state)
+        # Reuse the existing level/reward engine. Local grants and durable
+        # role intent commit with the source award.
+        # A capped receipt without a new unlock never evaluates new rewards.
+        reward_events = self._prepare_rewards(config, state) if awarded or giver_unlocked else []
+        await self._commit(ctx, giver, raw_member, raw_config, state,
+                           receipt=(key, {"evidence": dict(evidence), "awardedXp": awarded}),
+                           daily=(day_key, raw_day, daily), unlocked_at=occurred,
+                           extra={pair_key: (pair, pair or {"since": occurred})})
+        reward_events.extend(await self._settle_role_rewards(ctx, giver))
+        if awarded:
+            await ctx.audit.write(action="progression.xp.awarded", target=str(giver),
+                                  metadata={"source": "sayThanks", "xp": awarded})
+        for achievement in giver_unlocked:
+            await ctx.audit.write(action="progression.achievement.unlocked", target=str(giver),
+                                  metadata={"achievement": achievement["id"], "xp": achievement["xp"]})
+        unlocked.extend({"memberId": giver, **item} for item in giver_unlocked)
+        current = await self._member_state(ctx, giver)
+        level, level_xp, needed = level_for_xp(current["totalXp"], config["levelCurve"])
+        reason = "awarded" if awarded else ("recorded" if policy["xp"] == 0 else "capped")
+        return {"receiptId": ident, "memberId": giver, "awardedXp": awarded,
+                "reason": reason,
+                "dailySourceXp": int(daily.get("sayThanks", 0)),
+                "totalXp": current["totalXp"], "level": level,
+                "currentLevelXp": level_xp, "xpToNextLevel": needed,
+                "unlockedAchievements": tuple(unlocked),
+                "rewardEvents": tuple(reward_events),
+                "pendingRewardIds": tuple(sorted(current["pendingRewards"]))}
+
     async def record_activity(self, ctx, payload) -> Mapping[str, Any]:
         self._trusted_observation(ctx)
         member_id = _discord_id(payload.get("memberId"), "memberId")
@@ -1052,59 +1433,11 @@ class ProgressionSkill:
             credited = min(units, awarded // int(source["xp"]))
             state["rewardMetrics"][metric] = int(state["rewardMetrics"].get(metric, 0)) + multiplier * credited
 
-        unlocked = []
-        owned = set(state["achievements"])
-        for achievement in config["achievements"]:
-            if not achievement.get("enabled"):
-                continue
-            achievement_id = achievement["id"]
-            condition = achievement.get("condition")
-            if not condition or condition["type"] != "metric_at_least":
-                continue
-
-            metric_totals = state["rewardMetrics"] if achievement.get("repeatable") else state["metrics"]
-            metric_value = int(metric_totals.get(condition["metric"], 0))
-            threshold = int(condition["threshold"])
-            if metric_value < threshold:
-                continue
-
-            previous_count = int(state["achievementCounts"].get(achievement_id, 0))
-            repeatable = bool(achievement.get("repeatable"))
-            if repeatable:
-                repeat_every = int(condition["repeatEvery"])
-                eligible_count = 1 + (metric_value - threshold) // repeat_every
-                pending = max(0, eligible_count - previous_count)
-                occurrence_count = min(pending, MAX_REPEAT_AWARDS_PER_CALL)
-                if occurrence_count <= 0:
-                    continue
-            else:
-                if achievement_id in owned:
-                    continue
-                occurrence_count = 1
-
-            if achievement_id not in owned:
-                owned.add(achievement_id)
-                state["achievements"].append(achievement_id)
-
-            new_count = previous_count + occurrence_count
-            state["achievementCounts"][achievement_id] = new_count
-            bonus = int(achievement["xp"]) * occurrence_count
-            state["totalXp"] += bonus
-            state["sourceXp"]["achievement"] = int(
-                state["sourceXp"].get("achievement", 0)
-            ) + bonus
-            unlocked.append({
-                "id": achievement_id,
-                "name": achievement["name"],
-                "emoji": achievement.get("emoji", ""),
-                "xp": bonus,
-                "occurrences": occurrence_count,
-                "totalOccurrences": new_count,
-            })
+        unlocked = self._unlock_metric_achievements(config, state)
 
         reward_events = self._prepare_rewards(config, state)
         await self._commit(ctx, member_id, raw_member, raw_config, state, receipt=receipt,
-                           daily=(day_key, raw_day, daily))
+                           daily=(day_key, raw_day, daily), unlocked_at=occurred_at)
         reward_events.extend(await self._settle_role_rewards(ctx, member_id))
         pending_ids = tuple(sorted((await self._member_state(ctx, member_id))["pendingRewards"]))
         if awarded:
@@ -1124,10 +1457,11 @@ class ProgressionSkill:
         announcements = config["announcements"]
         announcement_sent = False
         if announcements.get("enabled") and announcements.get("channelId"):
-            primary_achievement = unlocked[0] if unlocked else {}
+            public_achievements = [item for item in unlocked if int(item["xp"]) > 0]
+            primary_achievement = public_achievements[0] if public_achievements else {}
             primary_reward = reward_events[0] if reward_events else {}
             should_send = (
-                (unlocked and announcements.get("achievement"))
+                (public_achievements and announcements.get("achievement"))
                 or (reward_events and announcements.get("reward"))
                 or (level > previous_level and announcements.get("levelUp"))
             )
@@ -1245,10 +1579,11 @@ class ProgressionSkill:
             new_count = previous_count + 1
             state["achievementCounts"][achievement_id] = new_count
             bonus = int(achievement["xp"])
-            state["totalXp"] += bonus
-            state["sourceXp"]["achievement"] = int(
-                state["sourceXp"].get("achievement", 0)
-            ) + bonus
+            if bonus:
+                state["totalXp"] += bonus
+                state["sourceXp"]["achievement"] = int(
+                    state["sourceXp"].get("achievement", 0)
+                ) + bonus
             unlocked.append({
                 "id": achievement_id,
                 "name": achievement["name"],
@@ -1260,7 +1595,8 @@ class ProgressionSkill:
 
         reward_events = self._prepare_rewards(config, state)
         await self._commit(ctx, member_id, raw_member, raw_config, state,
-                           receipt=(receipt_key, {"provider": provider, "signal": signal, "occurredAt": occurred_at}))
+                           receipt=(receipt_key, {"provider": provider, "signal": signal, "occurredAt": occurred_at}),
+                           unlocked_at=occurred_at)
         reward_events.extend(await self._settle_role_rewards(ctx, member_id))
         pending_ids = tuple(sorted((await self._member_state(ctx, member_id))["pendingRewards"]))
         await ctx.audit.write(
@@ -1287,10 +1623,11 @@ class ProgressionSkill:
         announcements = config["announcements"]
         announcement_sent = False
         if announcements.get("enabled") and announcements.get("channelId"):
-            primary_achievement = unlocked[0] if unlocked else {}
+            public_achievements = [item for item in unlocked if int(item["xp"]) > 0]
+            primary_achievement = public_achievements[0] if public_achievements else {}
             primary_reward = reward_events[0] if reward_events else {}
             should_send = (
-                (unlocked and announcements.get("achievement"))
+                (public_achievements and announcements.get("achievement"))
                 or (reward_events and announcements.get("reward"))
                 or (level > previous_level and announcements.get("levelUp"))
             )
