@@ -1825,3 +1825,131 @@ class AppreciationSetupAndAchievementTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Thank You", names)
         self.assertNotIn("Unsung Hero", names)
         self.assertEqual(page["hiddenLockedCount"], 1)
+
+class XpHistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.skill = ProgressionSkill()
+        self.storage = FakeStorage()
+        self.ctx = SimpleNamespace(storage=self.storage, actor_id=None,
+                                   discord=FakeDiscord(), audit=FakeAudit())
+        self.actor = SimpleNamespace(**{**vars(self.ctx), "actor_id": 7})
+        config = deepcopy(DEFAULT_CONFIG)
+        config["achievements"] = []
+        config["xpSources"]["voice"]["dailyCap"] = 100
+        self.storage.data["config.v1"] = config
+
+    async def award(self, key, *, member=7, source="voice", units=1):
+        return await self.skill.record_activity(self.ctx, {
+            "memberId": member, "source": source, "units": units,
+            "occurredAt": 1700000000, "dedupeKey": key,
+        })
+
+    async def history(self, actor=None):
+        return (await self.skill.xp_history(actor or self.actor, {}))["entries"]
+
+    async def test_latest_ten_persist_across_restart_and_keep_tie_order(self):
+        for index in range(12):
+            with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000 + index // 2):
+                await self.award(str(index))
+        self.skill = ProgressionSkill()
+        expected = [
+            {"source": "voice", "xp": 5, "awardedAt": 1800000000 + i // 2}
+            for i in reversed(range(2, 12))
+        ]
+        self.assertEqual(await self.history(), expected)
+        self.assertEqual(self.storage.data["xp-history.v1:7"], expected)
+        self.assertEqual(self.storage.data["member.v1:7"]["totalXp"], 60)
+
+    async def test_partial_cap_zero_duplicate_disabled_and_failed_cas(self):
+        self.storage.data["config.v1"]["xpSources"]["voice"]["dailyCap"] = 7
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.award("one")
+            before = deepcopy(self.storage.data)
+            transact = self.storage.transact
+            async def fail(**kwargs):
+                self.assertIn("xp-history.v1:7", kwargs["writes"])
+                return False
+            self.storage.transact = fail
+            with self.assertRaises(ManagementConflictError):
+                await self.award("two")
+            self.assertEqual(self.storage.data, before)
+            self.storage.transact = transact
+            self.assertEqual((await self.award("two"))["awardedXp"], 2)
+            before_history = await self.history()
+            self.assertEqual([r["xp"] for r in before_history], [2, 5])
+            self.assertEqual((await self.award("two"))["reason"], "duplicate")
+            self.assertEqual((await self.award("three"))["awardedXp"], 0)
+            self.storage.data["config.v1"]["xpSources"]["voice"]["enabled"] = False
+            self.assertEqual((await self.award("four"))["reason"], "disabled")
+            self.assertEqual(await self.history(), before_history)
+
+    async def test_external_signal_and_reward_actual_source_deltas(self):
+        config = self.storage.data["config.v1"]
+        config["achievements"] = [deepcopy(next(
+            item for item in DEFAULT_CONFIG["achievements"] if item["id"] == "first-game"
+        ))]
+        config["rewards"] = [{
+            "id": "starter-pack", "name": "Starter Pack", "enabled": True,
+            "trigger": {"type": "xp", "xp": 25},
+            "grants": [{"type": "xp_bonus", "xp": 10}],
+        }]
+        signal = {"memberId": 7, "provider": "profile", "signal": "first_game_added",
+                  "dedupeKey": "private-event-id", "occurredAt": 1700000000}
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.skill.record_signal(self.ctx, signal)
+            await self.skill.record_signal(self.ctx, signal)
+        self.assertEqual(await self.history(), [
+            {"source": "reward", "xp": 10, "awardedAt": 1800000000},
+            {"source": "achievement", "xp": 25, "awardedAt": 1800000000},
+        ])
+
+    async def test_private_actor_only_and_no_read_side_effects(self):
+        await self.award("private-peer", member=8)
+        self.storage.data["member.v1:7"] = {"totalXp": 42, "sourceXp": {"voice": 42}}
+        before = deepcopy(self.storage.data)
+        self.assertEqual(await self.history(), [])
+        self.assertEqual(len(await self.history(SimpleNamespace(**{**vars(self.actor), "actor_id": 8}))), 1)
+        for payload in ({"memberId": 8}, {"memberId": 7}, {"guildId": 1}, {"actorId": 8}, {"limit": 1}, None):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.xp_history(self.actor, payload)
+        with self.assertRaises(PermissionError):
+            await self.skill.xp_history(self.ctx, {})
+        for member in (SimpleNamespace(id=8, is_bot=False), SimpleNamespace(id=7, is_bot=True)):
+            async def lookup(**kwargs):
+                return member
+            with patch.object(self.actor.discord, "get_member", lookup), self.assertRaises(PermissionError):
+                await self.history()
+        with patch.object(self.actor.discord, "get_member", side_effect=ResourceNotFoundError("missing")):
+            with self.assertRaises(ResourceNotFoundError):
+                await self.history()
+        self.assertEqual(self.storage.data, before)
+        self.assertEqual(await self.history(SimpleNamespace(**{**vars(self.actor), "storage": FakeStorage()})), [])
+
+    async def test_custom_source_and_stored_metadata_are_not_disclosed(self):
+        self.storage.data["config.v1"]["xpSources"]["private-id-12345"] = {"enabled": True, "xp": 4}
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.award("private-key", source="private-id-12345")
+        self.storage.data["xp-history.v1:7"][0]["otherMemberId"] = 8
+        self.assertEqual(await self.history(), [{"source": "other", "xp": 4, "awardedAt": 1800000000}])
+
+    async def test_registered_public_contract(self):
+        handlers = {}
+        await self.skill.register(SimpleNamespace(management=SimpleNamespace(expose=handlers.__setitem__)))
+        self.assertEqual(handlers["progression.xp-history.v1"], self.skill.xp_history)
+        self.assertEqual(await handlers["progression.xp-history.v1"](self.actor, {}), {"entries": []})
+
+    async def test_existing_thanks_award_journal_contains_no_counterparty(self):
+        from hashlib import sha256
+        self.storage.data["config.v1"]["appreciationXp"] = {
+            "enabled": True, "epoch": 1700000000, "xp": 5, "dailyCap": 100,
+        }
+        receipt = {"receiptId": sha256(b"123:event:1700000000:7:8").hexdigest(),
+                   "guildId": 123, "occurrenceId": "event:1700000000",
+                   "giverId": "7", "recipientId": "8", "acceptedAt": 1700003600,
+                   "epoch": 1700000000}
+        self.ctx.guild_id = 123
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, receipt))["awardedXp"], 5)
+            self.assertEqual((await self.skill.record_appreciation_receipt(self.ctx, receipt))["reason"], "duplicate")
+        self.assertEqual(await self.history(), [{"source": "sayThanks", "xp": 5, "awardedAt": 1800000000}])
+        self.assertEqual(await self.history(SimpleNamespace(**{**vars(self.actor), "actor_id": 8})), [])

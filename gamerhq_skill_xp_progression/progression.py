@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.4.0"
+SKILL_VERSION = "0.5.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -38,6 +38,15 @@ MAX_LEADERBOARD_MEMBER_LOOKUPS = 100
 CONFIG_KEY = "config.v1"
 MEMBER_KEY_PREFIX = "member.v1:"
 ACHIEVEMENT_UNLOCK_KEY_PREFIX = "achievement-unlocks.v1:"
+XP_HISTORY_KEY_PREFIX = "xp-history.v1:"
+XP_HISTORY_LIMIT = 10
+# Only stable categories are projected; custom configuration keys can contain
+# arbitrary strings and are deliberately represented by the neutral "other".
+XP_HISTORY_SOURCES = (
+    "voice", "chat", "lfgParticipation", "eventHost", "communityEvent",
+    "tournamentParticipation", "tournamentWin", "sayThanks", "other",
+    "achievement", "reward",
+)
 
 STATUS_API = "progression.status.v1"
 GET_CONFIG_API = "progression.get-config.v1"
@@ -47,6 +56,7 @@ PREVIEW_LEVEL_API = "progression.preview-level.v1"
 RECORD_ACTIVITY_API = "progression.record-activity.v1"
 RECORD_SIGNAL_API = "progression.record-signal.v1"
 MEMBER_STATUS_API = "progression.member-status.v1"
+XP_HISTORY_API = "progression.xp-history.v1"
 ACHIEVEMENT_COLLECTION_API = "progression.achievement-collection.v1"
 COLLECTION_FILTERS = ("all", "unlocked", "locked", "standard", "hidden", "special")
 COLLECTION_CATEGORIES = ("general", "voice", "events", "community", "appreciation")
@@ -69,6 +79,7 @@ PROGRESSION_MANAGEMENT_APIS = (
     APPRECIATION_SETUP_API,
     LEADERBOARD_API,
     LEADERBOARD_VISIBILITY_API,
+    XP_HISTORY_API,
 )
 
 PROGRESSION_CAPABILITIES = (
@@ -649,6 +660,7 @@ class ProgressionSkill:
         ctx.management.expose(APPRECIATION_SETUP_API, self.appreciation_setup)
         ctx.management.expose(LEADERBOARD_API, self.leaderboard)
         ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
+        ctx.management.expose(XP_HISTORY_API, self.xp_history)
 
     async def enable(self, ctx) -> None:
         if await ctx.storage.get(CONFIG_KEY) is None:
@@ -784,6 +796,28 @@ class ProgressionSkill:
             "leaderboardEnabled": config["leaderboard"]["enabled"],
             "leaderboardVisible": state["leaderboardVisible"],
         }
+
+    @staticmethod
+    def _history_entries(raw):
+        """Project only the bounded, privacy-safe journal fields."""
+        if not isinstance(raw, list):
+            return []
+        return [
+            {"source": row["source"], "xp": row["xp"], "awardedAt": row["awardedAt"]}
+            for row in raw[:XP_HISTORY_LIMIT]
+            if isinstance(row, Mapping)
+            and row.get("source") in XP_HISTORY_SOURCES
+            and type(row.get("xp")) is int and row["xp"] > 0
+            and type(row.get("awardedAt")) is int and row["awardedAt"] > 0
+        ]
+
+    async def xp_history(self, ctx, payload) -> Mapping[str, Any]:
+        """Self-only, guild-scoped read; no member selector or public metadata."""
+        actor = await self._current_actor(ctx)
+        if not isinstance(payload, Mapping) or payload:
+            raise ValueError("XP history does not accept any parameters.")
+        stored = await ctx.storage.get(XP_HISTORY_KEY_PREFIX + str(actor))
+        return {"entries": self._history_entries(stored)}
 
     async def achievement_collection(self, ctx, payload) -> Mapping[str, Any]:
         """Private, read-only projection of authoritative achievement definitions and progress."""
@@ -978,6 +1012,26 @@ class ProgressionSkill:
                     metadata.setdefault(ident, unlocked_at)
                 checks[metadata_key] = raw_metadata
                 writes[metadata_key] = metadata
+        # Journal actual positive source deltas, not configured rates or receipt
+        # requests. One entry per credited category in this atomic transaction.
+        # The separate key preserves the member.v1 schema for existing readers.
+        previous_sources = self._normalize_member_state(raw_member)["sourceXp"]
+        deltas = {}
+        for source, total in state["sourceXp"].items():
+            delta = int(total) - int(previous_sources.get(source, 0))
+            if delta > 0:
+                category = source if source in XP_HISTORY_SOURCES else "other"
+                deltas[category] = deltas.get(category, 0) + delta
+        if deltas:
+            history_key = XP_HISTORY_KEY_PREFIX + str(member_id)
+            raw_history = await ctx.storage.get(history_key)
+            awarded_at = int(time.time())
+            newest = [
+                {"source": category, "xp": deltas[category], "awardedAt": awarded_at}
+                for category in reversed(XP_HISTORY_SOURCES) if category in deltas
+            ]
+            checks[history_key] = raw_history
+            writes[history_key] = (newest + self._history_entries(raw_history))[:XP_HISTORY_LIMIT]
         if not await ctx.storage.transact(checks=checks, writes=writes):
             raise ManagementConflictError("Progression state changed. Retry the same observation.")
 
