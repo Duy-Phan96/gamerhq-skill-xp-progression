@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.5.0"
+SKILL_VERSION = "0.6.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -62,6 +62,7 @@ COLLECTION_FILTERS = ("all", "unlocked", "locked", "standard", "hidden", "specia
 COLLECTION_CATEGORIES = ("general", "voice", "events", "community", "appreciation")
 APPRECIATION_AWARD_API = "progression.appreciation-award.v1"
 APPRECIATION_SETUP_API = "progression.appreciation-setup.v1"
+CATALOG_SETUP_API = "progression.catalog-setup.v1"
 LEADERBOARD_API = "progression.leaderboard.v1"
 LEADERBOARD_VISIBILITY_API = "progression.leaderboard-visibility.v1"
 
@@ -77,6 +78,7 @@ PROGRESSION_MANAGEMENT_APIS = (
     ACHIEVEMENT_COLLECTION_API,
     APPRECIATION_AWARD_API,
     APPRECIATION_SETUP_API,
+    CATALOG_SETUP_API,
     LEADERBOARD_API,
     LEADERBOARD_VISIBILITY_API,
     XP_HISTORY_API,
@@ -343,6 +345,73 @@ APPRECIATION_ACHIEVEMENTS = (
 )
 
 
+def _catalog_achievement(ident, name, emoji, description, xp, condition, *, kind="standard",
+                         category="general", repeatable=False):
+    return {"id": ident, "name": name, "emoji": emoji, "description": description, "xp": xp,
+            "enabled": True, "repeatable": repeatable, "collectionKind": kind,
+            "collectionCategory": category, "condition": condition}
+
+
+def _metric(metric, threshold):
+    return {"type": "metric_at_least", "metric": metric, "threshold": threshold}
+
+
+def _signal(signal, threshold=1, provider="fun"):
+    condition = {"type": "external_signal", "provider": provider, "signal": signal}
+    if threshold > 1:
+        condition["threshold"] = threshold
+    return condition
+
+
+HIDDEN_XP = 25
+LEGEND_ID = "gamerhq-legend"
+
+# Owner wish 2026-12-17: more standard goals, funny hidden achievements,
+# yearly holidays and one GamerHQ Legend for the whole collection (hidden
+# included). The Host observes times/voice and sends bounded, deduplicated
+# signals; the Skill only counts and unlocks. Added once per guild by the
+# trusted catalogue setup contract, never by default.
+EXTENDED_ACHIEVEMENTS = (
+    _catalog_achievement("party-starter", "Party Starter", "🎉", "Host your first completed event.", 50,
+                         _metric("eventsHosted", 1), category="events"),
+    _catalog_achievement("squad-goals", "Squad Goals", "🧑‍🤝‍🧑", "Take part in 25 completed events.", 200,
+                         _metric("lfgParticipations", 25), category="events"),
+    _catalog_achievement("event-legend", "Event Legend", "🗓️", "Take part in 50 completed events.", 400,
+                         _metric("lfgParticipations", 50), category="events"),
+    _catalog_achievement("host-legend", "Host Legend", "👑", "Host 50 completed events.", 750,
+                         _metric("eventsHosted", 50), category="events"),
+    _catalog_achievement("voice-legend", "Voice Legend", "🎧", "Spend 500 active hours in voice with other members.",
+                         1500, _metric("voiceMinutes", 30000), category="voice"),
+    _catalog_achievement("chatterbox", "Chatterbox", "💬", "Earn chat XP 1,000 times.", 150,
+                         _metric("chatMessages", 1000), category="community"),
+    _catalog_achievement("collector", "Collector", "🎮", "Add 10 games to your GamerHQ profile.", 50,
+                         _signal("games_collected_10", provider="profile")),
+    _catalog_achievement("night-owl", "Night Owl", "🦉", "Spend an hour in voice between 2 and 5 AM on 100 nights.",
+                         HIDDEN_XP, _signal("night_owl", 100), kind="hidden", category="voice"),
+    _catalog_achievement("early-bird", "Early Bird", "🐦", "Attend 100 events that start between 5 and 8 AM.",
+                         HIDDEN_XP, _signal("early_bird", 100), kind="hidden", category="events"),
+    _catalog_achievement("leet-timing", "Leet Timing", "🕐", "Send a message at 13:37 on 10 different days.",
+                         HIDDEN_XP, _signal("leet_timing", 10), kind="hidden", category="community"),
+    _catalog_achievement("blaze-it", "Blaze It", "🌿", "Send a message at 4:20 on 10 different days.",
+                         HIDDEN_XP, _signal("blaze_it", 10), kind="hidden", category="community"),
+    _catalog_achievement("marathon", "Marathon", "🏃", "Stay in voice for 24 hours straight.",
+                         HIDDEN_XP, _signal("voice_marathon"), kind="hidden", category="voice"),
+    _catalog_achievement("hello-anyone", "Hello? Anyone?", "📢", "Wait alone in voice for 24 hours in total.",
+                         HIDDEN_XP, _signal("alone_voice_hour", 24), kind="hidden", category="voice"),
+    _catalog_achievement("happy-new-year", "Happy New Year", "🎆", "Be in voice when the new year starts.",
+                         HIDDEN_XP, _signal("new_year"), kind="hidden", category="community", repeatable=True),
+    _catalog_achievement("merry-christmas", "Merry Christmas", "🎄", "Hang out on the server at Christmas.",
+                         HIDDEN_XP, _signal("christmas"), kind="hidden", category="community", repeatable=True),
+    _catalog_achievement("spooky-season", "Spooky Season", "🎃", "Hang out on the server on Halloween.",
+                         HIDDEN_XP, _signal("halloween"), kind="hidden", category="community", repeatable=True),
+    _catalog_achievement("easter-egg", "Easter Egg", "🐣", "Hang out on the server at Easter.",
+                         HIDDEN_XP, _signal("easter"), kind="hidden", category="community", repeatable=True),
+    # Boosting costs money, so it never gates the Legend.
+    _catalog_achievement(LEGEND_ID, "GamerHQ Legend", "🏅", "Unlock every other achievement, hidden ones included.",
+                         1000, {"type": "collection_complete", "exclude": ["server-booster"]}, kind="special"),
+)
+
+
 def xp_to_next(level: int, curve: Mapping[str, Any] | None = None) -> int:
     curve = curve or DEFAULT_CONFIG["levelCurve"]
     if level < 1:
@@ -500,7 +569,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             condition_type = str(condition.get("type", "")).strip()
             if condition_type == "metric_at_least":
                 metric = str(condition.get("metric", "")).strip()
-                allowed_metrics = {"voiceMinutes", "lfgParticipations", "eventsHosted", *APPRECIATION_METRICS}
+                allowed_metrics = {"voiceMinutes", "lfgParticipations", "eventsHosted", "chatMessages", *APPRECIATION_METRICS}
                 if metric not in allowed_metrics:
                     raise ValueError(f"achievement {achievement_id} references an unsupported metric")
                 condition["type"] = condition_type
@@ -519,6 +588,19 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                     condition.get("signal"),
                     f"achievement {achievement_id} signal",
                 )
+                if "threshold" in condition:
+                    condition["threshold"] = _positive_int(
+                        condition.get("threshold"), f"achievement {achievement_id} threshold", maximum=100_000)
+                    if item["repeatable"] and condition["threshold"] != 1:
+                        raise ValueError(f"achievement {achievement_id} repeatable signals cannot use a threshold")
+            elif condition_type == "collection_complete":
+                if item["repeatable"]:
+                    raise ValueError(f"achievement {achievement_id} collection achievements cannot repeat")
+                exclude = condition.get("exclude", [])
+                if not isinstance(exclude, (list, tuple)) or len(exclude) > 50:
+                    raise ValueError(f"achievement {achievement_id} exclude must be a short list")
+                condition = {"type": condition_type,
+                             "exclude": sorted({_bounded_identifier(str(x).strip().lower(), "exclude") for x in exclude})}
             else:
                 raise ValueError(f"achievement {achievement_id} has an unsupported condition")
             if item["repeatable"]:
@@ -658,6 +740,7 @@ class ProgressionSkill:
         ctx.management.expose(ACHIEVEMENT_COLLECTION_API, self.achievement_collection)
         ctx.management.expose(APPRECIATION_AWARD_API, self.record_appreciation_receipt)
         ctx.management.expose(APPRECIATION_SETUP_API, self.appreciation_setup)
+        ctx.management.expose(CATALOG_SETUP_API, self.catalog_setup)
         ctx.management.expose(LEADERBOARD_API, self.leaderboard)
         ctx.management.expose(LEADERBOARD_VISIBILITY_API, self.leaderboard_visibility)
         ctx.management.expose(XP_HISTORY_API, self.xp_history)
@@ -750,6 +833,7 @@ class ProgressionSkill:
             "achievementCounts": dict(state.get("achievementCounts") or {}),
             "seenActivity": list(state.get("seenActivity") or []),
             "seenSignals": list(state.get("seenSignals") or []),
+            "signalCounts": dict(state.get("signalCounts") or {}),
             "badges": list(state.get("badges") or []),
             "titles": list(state.get("titles") or []),
             "claimedRewards": list(state.get("claimedRewards") or []),
@@ -862,6 +946,14 @@ class ProgressionSkill:
                     target += max(0, occurrences) * int(condition["repeatEvery"])
                 progress = {"current": max(0, min(target, int(totals.get(condition["metric"], 0)))),
                             "target": target}
+            elif condition and not unlocked and condition["type"] == "external_signal" \
+                    and int(condition.get("threshold", 1)) > 1:
+                target = int(condition["threshold"])
+                current = int(state["signalCounts"].get(f"{condition['provider']}:{condition['signal']}", 0))
+                progress = {"current": max(0, min(target, current)), "target": target}
+            elif condition and not unlocked and condition["type"] == "collection_complete":
+                required = self._collection_requirements(config, item)
+                progress = {"current": len(required & owned), "target": len(required)}
             date = dates.get(ident) if unlocked else None
             if type(date) is not int or not 0 < date <= 4_102_444_800:
                 date = None
@@ -1202,10 +1294,45 @@ class ProgressionSkill:
                 "id": achievement_id,
                 "name": achievement["name"],
                 "emoji": achievement.get("emoji", ""),
+                "kind": achievement.get("collectionKind", "standard"),
                 "xp": bonus,
                 "occurrences": occurrence_count,
                 "totalOccurrences": new_count,
             })
+        unlocked.extend(ProgressionSkill._unlock_collection_achievements(config, state))
+        return unlocked
+
+    @staticmethod
+    def _collection_requirements(config, achievement):
+        """Every other enabled, non-collection achievement minus the exclusions."""
+        exclude = set(achievement["condition"].get("exclude", ()))
+        return {item["id"] for item in config["achievements"]
+                if item.get("enabled") and item["id"] != achievement["id"] and item["id"] not in exclude
+                and (item.get("condition") or {}).get("type") != "collection_complete"}
+
+    @staticmethod
+    def _unlock_collection_achievements(config, state):
+        unlocked = []
+        owned = set(state["achievements"])
+        for achievement in config["achievements"]:
+            condition = achievement.get("condition")
+            if (not achievement.get("enabled") or not condition
+                    or condition["type"] != "collection_complete" or achievement["id"] in owned):
+                continue
+            required = ProgressionSkill._collection_requirements(config, achievement)
+            if not required or not required <= owned:
+                continue
+            owned.add(achievement["id"])
+            state["achievements"].append(achievement["id"])
+            state["achievementCounts"][achievement["id"]] = 1
+            bonus = int(achievement["xp"])
+            if bonus:
+                state["totalXp"] += bonus
+                state["sourceXp"]["achievement"] = int(state["sourceXp"].get("achievement", 0)) + bonus
+            unlocked.append({"id": achievement["id"], "name": achievement["name"],
+                             "emoji": achievement.get("emoji", ""),
+                             "kind": achievement.get("collectionKind", "standard"),
+                             "xp": bonus, "occurrences": 1, "totalOccurrences": 1})
         return unlocked
 
     async def appreciation_setup(self, ctx, payload) -> Mapping[str, Any]:
@@ -1244,6 +1371,36 @@ class ProgressionSkill:
         await ctx.audit.write(action="progression.appreciation.updated", target="progression",
                               metadata={"enabled": enabled, "xp": config["appreciationXp"]["xp"]})
         return {"appreciationXp": config["appreciationXp"], "revision": config["revision"]}
+
+    async def catalog_setup(self, ctx, payload) -> Mapping[str, Any]:
+        """Trusted Host-only switch for the extended GamerHQ achievement catalogue.
+
+        Adds missing catalogue achievements once; existing IDs, owner edits,
+        earned history and disabled entries stay untouched. Idempotent.
+        """
+        self._trusted_observation(ctx)
+        if not isinstance(payload, Mapping) or set(payload) - {"catalog", "expectedRevision"} \
+                or payload.get("catalog") != "gamerhq-extended-v1":
+            raise ValueError("Invalid achievement catalogue setup.")
+        raw_config = await ctx.storage.get(CONFIG_KEY)
+        current = validate_config(raw_config if raw_config is not None else DEFAULT_CONFIG)
+        expected = payload.get("expectedRevision")
+        if expected is not None and expected != current["revision"]:
+            raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
+        known = {item["id"] for item in current["achievements"]}
+        missing = [deepcopy(item) for item in EXTENDED_ACHIEVEMENTS if item["id"] not in known]
+        if not missing:
+            return {"added": (), "revision": current["revision"]}
+        config = deepcopy(current)
+        config["achievements"].extend(missing)
+        config = validate_config(config)
+        config["revision"] = int(current["revision"]) + 1
+        if not await ctx.storage.compare_and_set(CONFIG_KEY, raw_config, config):
+            raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
+        added = tuple(item["id"] for item in missing)
+        await ctx.audit.write(action="progression.catalog.updated", target="progression",
+                              metadata={"catalog": "gamerhq-extended-v1", "added": len(added)})
+        return {"added": added, "revision": config["revision"]}
 
     @staticmethod
     def _count_thanks(state, metric, *, distinct_metric=None):
@@ -1480,7 +1637,8 @@ class ProgressionSkill:
                 state["lastActivity"]["chat"] = occurred_at
 
         metric = {"voice": "voiceMinutes", "lfgParticipation": "lfgParticipations",
-                  "communityEvent": "lfgParticipations", "eventHost": "eventsHosted"}.get(source_id)
+                  "communityEvent": "lfgParticipations", "eventHost": "eventsHosted",
+                  "chat": "chatMessages"}.get(source_id)
         if metric:
             multiplier = int(source.get("windowMinutes", 10)) if source_id == "voice" else 1
             state["metrics"][metric] = int(state["metrics"].get(metric, 0)) + multiplier * units
@@ -1511,7 +1669,8 @@ class ProgressionSkill:
         announcements = config["announcements"]
         announcement_sent = False
         if announcements.get("enabled") and announcements.get("channelId"):
-            public_achievements = [item for item in unlocked if int(item["xp"]) > 0]
+            public_achievements = [item for item in unlocked
+                                   if int(item["xp"]) > 0 and item.get("kind") != "hidden"]
             primary_achievement = public_achievements[0] if public_achievements else {}
             primary_reward = reward_events[0] if reward_events else {}
             should_send = (
@@ -1611,6 +1770,14 @@ class ProgressionSkill:
 
         unlocked = []
         owned = set(state["achievements"])
+        signal_key = f"{provider}:{signal}"
+        # Count only signals some achievement listens to; unknown signals
+        # never grow member state.
+        if any((item.get("condition") or {}).get("type") == "external_signal"
+               and item["condition"]["provider"] == provider and item["condition"]["signal"] == signal
+               for item in config["achievements"]):
+            state["signalCounts"][signal_key] = int(state["signalCounts"].get(signal_key, 0)) + 1
+        signal_count = int(state["signalCounts"].get(signal_key, 0))
         for achievement in config["achievements"]:
             if not achievement.get("enabled"):
                 continue
@@ -1624,6 +1791,8 @@ class ProgressionSkill:
             repeatable = bool(achievement.get("repeatable"))
             previous_count = int(state["achievementCounts"].get(achievement_id, 0))
             if not repeatable and achievement_id in owned:
+                continue
+            if not repeatable and signal_count < int(condition.get("threshold", 1)):
                 continue
 
             if achievement_id not in owned:
@@ -1642,10 +1811,13 @@ class ProgressionSkill:
                 "id": achievement_id,
                 "name": achievement["name"],
                 "emoji": achievement.get("emoji", ""),
+                "kind": achievement.get("collectionKind", "standard"),
                 "xp": bonus,
                 "occurrences": 1,
                 "totalOccurrences": new_count,
             })
+        if unlocked:
+            unlocked.extend(self._unlock_collection_achievements(config, state))
 
         reward_events = self._prepare_rewards(config, state)
         await self._commit(ctx, member_id, raw_member, raw_config, state,
@@ -1677,7 +1849,8 @@ class ProgressionSkill:
         announcements = config["announcements"]
         announcement_sent = False
         if announcements.get("enabled") and announcements.get("channelId"):
-            public_achievements = [item for item in unlocked if int(item["xp"]) > 0]
+            public_achievements = [item for item in unlocked
+                                   if int(item["xp"]) > 0 and item.get("kind") != "hidden"]
             primary_achievement = public_achievements[0] if public_achievements else {}
             primary_reward = reward_events[0] if reward_events else {}
             should_send = (

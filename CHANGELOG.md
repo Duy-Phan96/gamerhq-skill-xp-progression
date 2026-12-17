@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 — Extended achievement catalogue (owner wish 2026-12-17)
+
+- New trusted Host-only `progression.catalog-setup.v1` (`{"catalog": "gamerhq-extended-v1"}`): adds the missing extended achievements once. Existing IDs, owner edits, disabled entries and earned history stay untouched; idempotent; rejects any actor.
+- Catalogue: Party Starter, Squad Goals, Event Legend, Host Legend, Voice Legend, Chatterbox, Collector; hidden Night Owl, Early Bird, Leet Timing, Blaze It, Marathon, Hello? Anyone?; repeatable hidden holidays (New Year, Christmas, Halloween, Easter); special GamerHQ Legend.
+- `external_signal` conditions accept an optional `threshold` (non-repeatable only). The Skill counts unique deduplicated signals per member in `signalCounts`, only for signals a configured achievement listens to.
+- New `collection_complete` condition (non-repeatable, optional `exclude` list): unlocks when every other enabled, non-collection achievement is owned. GamerHQ Legend excludes the paid Server Booster.
+- New `chatMessages` metric, counted from credited chat activity.
+- Unlocked achievement entries carry `kind` (standard, hidden, special). Hidden unlocks are left out of the Skill's own public announcement so the Host can celebrate them without revealing the requirement.
+- Collection shows progress for visible signal-threshold and collection achievements; locked hidden entries stay counted only.
+- Existing APIs, storage keys, permissions and Runtime API 1 are unchanged.
+
 ## 0.5.0 — Unreleased XP history candidate
 
 - Expose private, read-only `progression.xp-history.v1` for the verified current human member; no member selector, actorless read, or foreign IDs.
