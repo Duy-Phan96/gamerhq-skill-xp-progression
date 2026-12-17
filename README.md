@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.6.1` (extended achievement catalogue)
+**Version:** `0.7.0` (complete XP history)
 
 **Runtime API:** `1`
 
@@ -83,6 +83,22 @@ Example response:
   generate history. An empty list means no recorded entries.
 - No new capabilities or Host UI. The release owner qualifies the paired
   wheel and wires private presentation separately.
+
+### Complete XP history (0.7.0)
+
+Owner wish 2026-12-17: members see every XP award, not only the latest ten.
+`progression.xp-history.v1` additionally accepts `{"page": n}` (whole number,
+0 = newest). The answer is `{"entries": [...], "page": n, "hasMore": bool}`
+with ten entries per page, newest first, same entry fields as above. `{}`
+keeps the 0.5.0 answer (latest ten).
+
+- Each award is also journaled under `xp-journal.v1:<member>:<YYYYMMDD>`
+  (UTC day, at most 600 entries per day, well below the 64 KiB value limit),
+  in the same transaction as the XP state.
+- Awards from 0.5.0–0.6.x exist only in the latest-ten list; the full history
+  appends those that are older than the first journal entry, so nothing is
+  shown twice. Earlier awards are not back-filled.
+- New source category `dailies` (Host Dailies).
 
 ## Architecture boundary
 

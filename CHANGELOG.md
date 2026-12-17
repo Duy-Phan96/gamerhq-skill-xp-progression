@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 — Complete XP history (owner wish 2026-12-17)
+
+- `progression.xp-history.v1` accepts an optional `{"page": n}` and then pages through every recorded award (ten per page, `hasMore`). `{}` is unchanged (latest ten).
+- Awards are journaled per member and UTC day (`xp-journal.v1:<member>:<YYYYMMDD>`, max 600 per day) in the same transaction. Pre-0.7.0 entries from the latest-ten list are appended without duplicates.
+- `dailies` is a known history source (was shown as `other`).
+
 ## 0.6.1 — Server Booster counts for GamerHQ Legend
 
 - Owner decision 2026-12-17: GamerHQ Legend also needs Server Booster (one boost is enough). New catalogues use `exclude: []`; `catalog-setup` moves an existing Legend from the exact 0.6.0 default `["server-booster"]` to `[]` and leaves any other owner edit untouched.

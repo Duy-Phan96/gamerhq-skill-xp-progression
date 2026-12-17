@@ -47,7 +47,7 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
         self.bot.skill_runtime = self.runtime
         report = load_external_skill_packages(self.runtime, ("progression",))
         self.assertEqual(report.loaded, ("progression",))
-        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.6.1")
+        self.assertEqual(self.runtime.registry.get("progression").manifest.version, "0.7.0")
         self.assertFalse(Path(gamerhq_skill_xp_progression.__file__).resolve().is_relative_to(Path.cwd()))
         await self.runtime.register_all()
         for ident in self.guilds:
@@ -106,6 +106,10 @@ class InstalledProgressionPairingTests(IsolatedAsyncioTestCase):
             await self.call("xp-history", {"memberId": ACTOR}, actor=PEER)
         with self.assertRaises(SkillManagementError):
             await self.call("xp-history")
+        full = await self.call("xp-history", {"page": 0}, actor=ACTOR)
+        self.assertEqual(full["entries"], history)
+        self.assertEqual((full["page"], full["hasMore"]), (0, False))
+        self.assertFalse((await self.call("xp-history", {"page": 0}, actor=PEER))["entries"])
 
     async def test_real_runtime_confirmed_event_receipts_survive_restart(self):
         evidence=CompletedOccurrenceEvidence(1,"paired-fixture",1790000000,1790000600,

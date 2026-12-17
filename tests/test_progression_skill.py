@@ -1938,6 +1938,52 @@ class XpHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handlers["progression.xp-history.v1"], self.skill.xp_history)
         self.assertEqual(await handlers["progression.xp-history.v1"](self.actor, {}), {"entries": []})
 
+    async def page(self, number, actor=None):
+        return await self.skill.xp_history(actor or self.actor, {"page": number})
+
+    async def test_full_history_pages_every_award_across_days(self):
+        self.storage.data["config.v1"]["xpSources"]["voice"]["dailyCap"] = 1000
+        for index in range(25):
+            # Two awards per day, so the journal spans several day keys.
+            with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000 + index * 43200):
+                await self.award(f"full-{index}")
+        first, second, third = await self.page(0), await self.page(1), await self.page(2)
+        self.assertEqual((first["page"], first["hasMore"], len(first["entries"])), (0, True, 10))
+        self.assertEqual((second["hasMore"], len(second["entries"])), (True, 10))
+        self.assertEqual((third["hasMore"], len(third["entries"])), (False, 5))
+        times = [row["awardedAt"] for page in (first, second, third) for row in page["entries"]]
+        self.assertEqual(times, [1800000000 + i * 43200 for i in reversed(range(25))])
+        self.assertEqual(first["entries"], await self.history())
+        self.assertEqual((await self.page(9))["entries"], [])
+        self.assertGreater(len([k for k in self.storage.data if k.startswith("xp-journal.v1:7:")]), 10)
+
+    async def test_full_history_appends_pre_journal_entries_without_duplicates(self):
+        legacy = [{"source": "voice", "xp": 5, "awardedAt": 1700000000 + i} for i in reversed(range(3))]
+        self.storage.data["xp-history.v1:7"] = deepcopy(legacy)
+        self.assertEqual((await self.page(0))["entries"], legacy)
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.award("after-upgrade")
+        entries = (await self.page(0))["entries"]
+        self.assertEqual(entries, [{"source": "voice", "xp": 5, "awardedAt": 1800000000}] + legacy)
+
+    async def test_full_history_is_actor_only_and_validates_page(self):
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.award("peer", member=8)
+            await self.award("member-70", member=70)
+        self.assertEqual((await self.page(0))["entries"], [])
+        self.assertEqual(len((await self.page(0, SimpleNamespace(**{**vars(self.actor), "actor_id": 8})))["entries"]), 1)
+        for payload in ({"page": -1}, {"page": "1"}, {"page": True}, {"page": 1.0}, {"page": 0, "memberId": 8}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.skill.xp_history(self.actor, payload)
+        with self.assertRaises(PermissionError):
+            await self.skill.xp_history(self.ctx, {"page": 0})
+
+    async def test_dailies_is_a_known_history_source(self):
+        self.storage.data["config.v1"]["xpSources"]["dailies"] = {"enabled": True, "xp": 10}
+        with patch("gamerhq_skill_xp_progression.progression.time.time", return_value=1800000000):
+            await self.award("daily", source="dailies")
+        self.assertEqual(await self.history(), [{"source": "dailies", "xp": 10, "awardedAt": 1800000000}])
+
     async def test_existing_thanks_award_journal_contains_no_counterparty(self):
         from hashlib import sha256
         self.storage.data["config.v1"]["appreciationXp"] = {
