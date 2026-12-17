@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.6.1"
+SKILL_VERSION = "0.7.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -40,12 +40,17 @@ MEMBER_KEY_PREFIX = "member.v1:"
 ACHIEVEMENT_UNLOCK_KEY_PREFIX = "achievement-unlocks.v1:"
 XP_HISTORY_KEY_PREFIX = "xp-history.v1:"
 XP_HISTORY_LIMIT = 10
+# 0.7.0 (owner wish 2026-12-17): the member sees every XP award, page by page.
+# One key per member and UTC day keeps each value far below the 64 KiB limit.
+XP_JOURNAL_KEY_PREFIX = "xp-journal.v1:"
+XP_JOURNAL_DAY_LIMIT = 600
+XP_HISTORY_PAGE_SIZE = 10
 # Only stable categories are projected; custom configuration keys can contain
 # arbitrary strings and are deliberately represented by the neutral "other".
 XP_HISTORY_SOURCES = (
     "voice", "chat", "lfgParticipation", "eventHost", "communityEvent",
     "tournamentParticipation", "tournamentWin", "sayThanks", "other",
-    "achievement", "reward",
+    "achievement", "reward", "dailies",
 )
 
 STATUS_API = "progression.status.v1"
@@ -882,24 +887,73 @@ class ProgressionSkill:
         }
 
     @staticmethod
-    def _history_entries(raw):
+    def _history_entries(raw, limit=XP_HISTORY_LIMIT):
         """Project only the bounded, privacy-safe journal fields."""
         if not isinstance(raw, list):
             return []
         return [
             {"source": row["source"], "xp": row["xp"], "awardedAt": row["awardedAt"]}
-            for row in raw[:XP_HISTORY_LIMIT]
+            for row in raw[:limit]
             if isinstance(row, Mapping)
             and row.get("source") in XP_HISTORY_SOURCES
             and type(row.get("xp")) is int and row["xp"] > 0
             and type(row.get("awardedAt")) is int and row["awardedAt"] > 0
         ]
 
+    @staticmethod
+    def _journal_day(awarded_at):
+        return time.strftime("%Y%m%d", time.gmtime(awarded_at))
+
+    async def _journal_keys(self, ctx, actor):
+        """All day keys of one member, newest first (bounded pages of 1000)."""
+        prefix = f"{XP_JOURNAL_KEY_PREFIX}{actor}:"
+        keys, cursor = [], ""
+        while True:
+            page = await ctx.storage.list_keys(prefix=prefix, after=cursor, limit=1000)
+            keys.extend(key for key in page if key.startswith(prefix) and len(key) == len(prefix) + 8)
+            if len(page) < 1000:
+                break
+            cursor = page[-1]
+        return sorted(keys, reverse=True)
+
+    async def _full_history_page(self, ctx, actor, page):
+        """Every recorded award, newest first; page 0 is the newest page."""
+        start = page * XP_HISTORY_PAGE_SIZE
+        wanted = start + XP_HISTORY_PAGE_SIZE + 1
+        entries = []
+        oldest = None
+        for key in await self._journal_keys(ctx, actor):
+            day = self._history_entries(await ctx.storage.get(key), XP_JOURNAL_DAY_LIMIT)
+            if day:
+                oldest = day[-1]["awardedAt"]
+            entries.extend(day)
+            if len(entries) >= wanted:
+                break
+        else:
+            # Awards from before 0.7.0 exist only in the latest-10 list. Entries
+            # journaled since then are skipped by time, so nothing is doubled.
+            legacy = self._history_entries(await ctx.storage.get(XP_HISTORY_KEY_PREFIX + str(actor)))
+            entries.extend(row for row in legacy if oldest is None or row["awardedAt"] < oldest)
+        return {
+            "entries": entries[start:start + XP_HISTORY_PAGE_SIZE],
+            "page": page,
+            "hasMore": len(entries) > start + XP_HISTORY_PAGE_SIZE,
+        }
+
     async def xp_history(self, ctx, payload) -> Mapping[str, Any]:
-        """Self-only, guild-scoped read; no member selector or public metadata."""
+        """Self-only, guild-scoped read; no member selector or public metadata.
+
+        ``{}`` returns the latest ten awards (0.5.0 behaviour). ``{"page": n}``
+        (0.7.0+) pages through every recorded award, ten per page.
+        """
         actor = await self._current_actor(ctx)
-        if not isinstance(payload, Mapping) or payload:
-            raise ValueError("XP history does not accept any parameters.")
+        if not isinstance(payload, Mapping) or (payload and set(payload) != {"page"}):
+            raise ValueError("XP history accepts only an optional page number.")
+        if payload:
+            page = payload["page"]
+            if type(page) is not int or not 0 <= page <= 100000:
+                raise ValueError("XP history page must be a non-negative whole number.")
+            return await self._full_history_page(ctx, actor, page)
         stored = await ctx.storage.get(XP_HISTORY_KEY_PREFIX + str(actor))
         return {"entries": self._history_entries(stored)}
 
@@ -1124,6 +1178,10 @@ class ProgressionSkill:
             ]
             checks[history_key] = raw_history
             writes[history_key] = (newest + self._history_entries(raw_history))[:XP_HISTORY_LIMIT]
+            journal_key = f"{XP_JOURNAL_KEY_PREFIX}{member_id}:{self._journal_day(awarded_at)}"
+            raw_journal = await ctx.storage.get(journal_key)
+            checks[journal_key] = raw_journal
+            writes[journal_key] = (newest + self._history_entries(raw_journal, XP_JOURNAL_DAY_LIMIT))[:XP_JOURNAL_DAY_LIMIT]
         if not await ctx.storage.transact(checks=checks, writes=writes):
             raise ManagementConflictError("Progression state changed. Retry the same observation.")
 
