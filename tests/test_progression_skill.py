@@ -2042,12 +2042,12 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(result["awardedXp"], 0)
         self.assertEqual(self.state()["metrics"]["chatMessages"], 1)
 
-    async def test_legend_needs_every_other_achievement_but_not_boost(self):
+    async def test_legend_needs_every_other_achievement_including_boost(self):
         await self.setup_catalog()
         config = self.storage.data["config.v1"]
         legend = next(item for item in config["achievements"] if item["id"] == "gamerhq-legend")
         required = ProgressionSkill._collection_requirements(config, legend)
-        self.assertNotIn("server-booster", required)
+        self.assertIn("server-booster", required)
         self.assertNotIn("gamerhq-legend", required)
         self.assertIn("night-owl", required)
         others = sorted(required - {"marathon"})
@@ -2083,3 +2083,20 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
             config["achievements"] = [bad]
             with self.assertRaises(ValueError):
                 validate_config(config)
+
+    async def test_setup_moves_only_the_old_default_exclusion(self):
+        await self.setup_catalog()
+        config = deepcopy(self.storage.data["config.v1"])
+        legend = next(item for item in config["achievements"] if item["id"] == "gamerhq-legend")
+        legend["condition"] = {"type": "collection_complete", "exclude": ["server-booster"]}
+        self.storage.data["config.v1"] = validate_config(config)
+        result = await self.setup_catalog()
+        self.assertEqual(result["added"], ())
+        legend = next(item for item in self.storage.data["config.v1"]["achievements"] if item["id"] == "gamerhq-legend")
+        self.assertEqual(legend["condition"]["exclude"], [])
+        config = deepcopy(self.storage.data["config.v1"])
+        next(item for item in config["achievements"] if item["id"] == "gamerhq-legend")["condition"]["exclude"] = ["chatterbox"]
+        self.storage.data["config.v1"] = validate_config(config)
+        revision = self.storage.data["config.v1"]["revision"]
+        await self.setup_catalog()
+        self.assertEqual(self.storage.data["config.v1"]["revision"], revision)

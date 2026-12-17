@@ -1,11 +1,15 @@
 # Changelog
 
+## 0.6.1 — Server Booster counts for GamerHQ Legend
+
+- Owner decision 2026-12-17: GamerHQ Legend also needs Server Booster (one boost is enough). New catalogues use `exclude: []`; `catalog-setup` moves an existing Legend from the exact 0.6.0 default `["server-booster"]` to `[]` and leaves any other owner edit untouched.
+
 ## 0.6.0 — Extended achievement catalogue (owner wish 2026-12-17)
 
 - New trusted Host-only `progression.catalog-setup.v1` (`{"catalog": "gamerhq-extended-v1"}`): adds the missing extended achievements once. Existing IDs, owner edits, disabled entries and earned history stay untouched; idempotent; rejects any actor.
 - Catalogue: Party Starter, Squad Goals, Event Legend, Host Legend, Voice Legend, Chatterbox, Collector; hidden Night Owl, Early Bird, Leet Timing, Blaze It, Marathon, Hello? Anyone?; repeatable hidden holidays (New Year, Christmas, Halloween, Easter); special GamerHQ Legend.
 - `external_signal` conditions accept an optional `threshold` (non-repeatable only). The Skill counts unique deduplicated signals per member in `signalCounts`, only for signals a configured achievement listens to.
-- New `collection_complete` condition (non-repeatable, optional `exclude` list): unlocks when every other enabled, non-collection achievement is owned. GamerHQ Legend excludes the paid Server Booster.
+- New `collection_complete` condition (non-repeatable, optional `exclude` list): unlocks when every other enabled, non-collection achievement is owned. GamerHQ Legend excluded the paid Server Booster (changed in 0.6.1).
 - New `chatMessages` metric, counted from credited chat activity.
 - Unlocked achievement entries carry `kind` (standard, hidden, special). Hidden unlocks are left out of the Skill's own public announcement so the Host can celebrate them without revealing the requirement.
 - Collection shows progress for visible signal-threshold and collection achievements; locked hidden entries stay counted only.

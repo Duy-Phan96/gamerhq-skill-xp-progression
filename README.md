@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.6.0` (extended achievement catalogue candidate)
+**Version:** `0.6.1` (extended achievement catalogue)
 
 **Runtime API:** `1`
 
@@ -43,7 +43,7 @@ achievements are added once; nothing existing is changed.
 | leet-timing, blaze-it | hidden | signals `fun/leet_timing`, `fun/blaze_it`, threshold 10 |
 | marathon, hello-anyone | hidden | signals `fun/voice_marathon` (1), `fun/alone_voice_hour` (24) |
 | happy-new-year, merry-christmas, spooky-season, easter-egg | hidden, repeatable | signals `fun/new_year`, `fun/christmas`, `fun/halloween`, `fun/easter` |
-| gamerhq-legend | special | `collection_complete`, excludes `server-booster` |
+| gamerhq-legend | special | `collection_complete`, every other enabled achievement (Server Booster included since 0.6.1) |
 
 The Host decides when a signal happened (local time, voice presence) and
 sends one deduplicated signal per day, night, event or year. The Skill
