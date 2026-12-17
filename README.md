@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.5.0` (unreleased XP history candidate)
+**Version:** `0.6.0` (extended achievement catalogue candidate)
 
 **Runtime API:** `1`
 
@@ -27,6 +27,27 @@ This repository contains the standalone Progression implementation originally ma
 - Declarative Management UI Schema for generic GamerHQ management surfaces.
 - Atomic activity/signal receipt and member-state writes through `dedupeKey`; legacy receipt history is preserved.
 - Durable per-day cap accounting and bounded post-commit role-grant recovery.
+
+## Extended achievement catalogue (0.6.0)
+
+The trusted Host calls `progression.catalog-setup.v1` with
+`{"catalog": "gamerhq-extended-v1"}` (no actor). Missing catalogue
+achievements are added once; nothing existing is changed.
+
+| ID | Kind | Condition |
+| --- | --- | --- |
+| party-starter, squad-goals, event-legend, host-legend | standard | `eventsHosted` 1/50, `lfgParticipations` 25/50 |
+| voice-legend, chatterbox | standard | `voiceMinutes` 30000, `chatMessages` 1000 |
+| collector | standard | signal `profile/games_collected_10` |
+| night-owl, early-bird | hidden | signals `fun/night_owl`, `fun/early_bird`, threshold 100 |
+| leet-timing, blaze-it | hidden | signals `fun/leet_timing`, `fun/blaze_it`, threshold 10 |
+| marathon, hello-anyone | hidden | signals `fun/voice_marathon` (1), `fun/alone_voice_hour` (24) |
+| happy-new-year, merry-christmas, spooky-season, easter-egg | hidden, repeatable | signals `fun/new_year`, `fun/christmas`, `fun/halloween`, `fun/easter` |
+| gamerhq-legend | special | `collection_complete`, excludes `server-booster` |
+
+The Host decides when a signal happened (local time, voice presence) and
+sends one deduplicated signal per day, night, event or year. The Skill
+only counts unique signals and unlocks.
 
 ## Private XP history (0.5.0)
 
