@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.6.0"
+SKILL_VERSION = "0.6.1"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -406,9 +406,9 @@ EXTENDED_ACHIEVEMENTS = (
                          HIDDEN_XP, _signal("halloween"), kind="hidden", category="community", repeatable=True),
     _catalog_achievement("easter-egg", "Easter Egg", "🐣", "Hang out on the server at Easter.",
                          HIDDEN_XP, _signal("easter"), kind="hidden", category="community", repeatable=True),
-    # Boosting costs money, so it never gates the Legend.
+    # Owner 2026-12-17: Server Booster counts too (one boost is enough).
     _catalog_achievement(LEGEND_ID, "GamerHQ Legend", "🏅", "Unlock every other achievement, hidden ones included.",
-                         1000, {"type": "collection_complete", "exclude": ["server-booster"]}, kind="special"),
+                         1000, {"type": "collection_complete", "exclude": []}, kind="special"),
 )
 
 
@@ -1389,9 +1389,15 @@ class ProgressionSkill:
             raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
         known = {item["id"] for item in current["achievements"]}
         missing = [deepcopy(item) for item in EXTENDED_ACHIEVEMENTS if item["id"] not in known]
-        if not missing:
+        # 0.6.0 shipped the Legend without Server Booster; move only that exact default.
+        legacy = [item for item in current["achievements"] if item["id"] == LEGEND_ID
+                  and (item.get("condition") or {}).get("exclude") == ["server-booster"]]
+        if not missing and not legacy:
             return {"added": (), "revision": current["revision"]}
         config = deepcopy(current)
+        for item in config["achievements"]:
+            if legacy and item["id"] == LEGEND_ID:
+                item["condition"] = {"type": "collection_complete", "exclude": []}
         config["achievements"].extend(missing)
         config = validate_config(config)
         config["revision"] = int(current["revision"]) + 1
