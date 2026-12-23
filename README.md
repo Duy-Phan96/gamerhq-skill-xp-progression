@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.7.0` (complete XP history)
+**Version:** `0.8.0` (optional levels without a cap)
 
 **Runtime API:** `1`
 
@@ -15,7 +15,7 @@ This repository contains the standalone Progression implementation originally ma
 ## Features
 
 - Configurable XP sources and daily caps.
-- Deterministic level curve, max level and level previews.
+- Deterministic level curve, optional maximum level and level previews.
 - Per-member total XP, per-source XP and activity metrics.
 - Private latest XP grants for the current member (up to ten).
 - Declarative metric and external-signal achievement conditions.
@@ -83,6 +83,13 @@ Example response:
   generate history. An empty list means no recorded entries.
 - No new capabilities or Host UI. The release owner qualifies the paired
   wheel and wires private presentation separately.
+
+### Levels without a cap (0.8.0)
+
+`levelCurve.unlimited: true` removes the level cap; `maxLevel` then stays stored but has
+no effect. Without the field, or with `false`, `maxLevel` caps levels as before. The
+status API reports `unlimitedLevels`. Reward levels may then exceed `maxLevel`; remove
+such rewards before going back to 0.7.0, which rejects them.
 
 ### Complete XP history (0.7.0)
 

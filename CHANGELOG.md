@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — Levels without a cap (owner wish 2026-12-23)
+
+- Optional `levelCurve.unlimited` (boolean, "No maximum level" in the Management UI). `true` lets members level up forever; the curve formula is unchanged. Absent or `false` keeps the `maxLevel` cap, so existing servers do not change on update.
+- `progression.status` additionally reports `unlimitedLevels`. Level rewards may lie above `maxLevel` while unlimited.
+- No migration: `maxLevel` stays stored and 0.7.0 can still read the configuration (levels are capped again there), unless a level reward above `maxLevel` was added.
+
 ## 0.7.0 — Complete XP history (owner wish 2026-12-17)
 
 - `progression.xp-history.v1` accepts an optional `{"page": n}` and then pages through every recorded award (ten per page, `hasMore`). `{}` is unchanged (latest ten).
