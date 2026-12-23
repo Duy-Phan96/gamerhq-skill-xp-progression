@@ -140,6 +140,36 @@ class ProgressionMathTests(unittest.TestCase):
         self.assertEqual(needed, 0)
         self.assertEqual(current, 999)
 
+    def test_unlimited_levels_match_the_walked_curve_beyond_the_cap(self):
+        for shape in ((75, 25, 0), (100, 20, 2), (1, 0, 0)):
+            curve = dict(zip(("base", "linear", "quadratic"), shape), maxLevel=5000)
+            free = dict(curve, maxLevel=100, unlimited=True)
+            for level in (1, 2, 3, 99, 100, 101, 250, 1001):
+                threshold = cumulative_xp_for_level(level, curve)
+                for total in {max(0, threshold - 1), threshold, threshold + 1}:
+                    self.assertEqual(level_for_xp(total, free), level_for_xp(total, curve))
+        # A flat curve and huge totals stay cheap.
+        self.assertEqual(level_for_xp(10 ** 12, dict(base=1, linear=0, quadratic=0, unlimited=True)),
+                         (10 ** 12 + 1, 0, 1))
+
+    def test_unlimited_is_optional_boolean_and_lifts_the_reward_limit(self):
+        config = deepcopy(DEFAULT_CONFIG)
+        self.assertNotIn("unlimited", validate_config(config)["levelCurve"])
+        config["rewards"] = [{"id": "l150", "name": "L150", "trigger": {"type": "level", "level": 150},
+                              "grants": [{"type": "badge", "badgeId": "x"}]}]
+        for value in (None, False):
+            if value is not None:
+                config["levelCurve"]["unlimited"] = value
+            with self.assertRaisesRegex(ValueError, "level is outside"):
+                validate_config(config)
+        config["levelCurve"]["unlimited"] = True
+        validated = validate_config(config)
+        self.assertEqual(validated["levelCurve"]["maxLevel"], 100)
+        self.assertEqual(validated["rewards"][0]["trigger"]["level"], 150)
+        config["levelCurve"]["unlimited"] = "yes"
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            validate_config(config)
+
 
 class ProgressionConfigTests(unittest.TestCase):
     def test_server_booster_achievement_name_and_xp_are_stable_defaults(self):
@@ -360,6 +390,7 @@ class ProgressionSkillTests(unittest.IsolatedAsyncioTestCase):
         await self.skill.enable(self.ctx)
         status = await self.skill.status(self.ctx, {})
         self.assertEqual(status["maxLevel"], 100)
+        self.assertIs(status["unlimitedLevels"], False)
         self.assertGreaterEqual(status["xpSourceCount"], 5)
         self.assertGreaterEqual(status["achievementCount"], 5)
         self.assertEqual(status["rewardCount"], 0)

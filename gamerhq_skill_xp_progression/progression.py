@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.7.0"
+SKILL_VERSION = "0.8.0"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -150,6 +150,7 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
                 ManagementField("linearGrowth", "Linear growth", "integer", "levelCurve.linear", minimum=0),
                 ManagementField("quadraticGrowth", "Quadratic growth", "integer", "levelCurve.quadratic", minimum=0),
                 ManagementField("maxLevel", "Maximum level", "integer", "levelCurve.maxLevel", minimum=1, maximum=1000),
+                ManagementField("unlimitedLevels", "No maximum level", "boolean", "levelCurve.unlimited"),
             ),
         ),
         ManagementSection(
@@ -434,10 +435,36 @@ def cumulative_xp_for_level(level: int, curve: Mapping[str, Any] | None = None) 
     return sum(xp_to_next(current, curve) for current in range(1, level))
 
 
+def _unlimited_level(total_xp: int, curve: Mapping[str, Any]) -> tuple[int, int]:
+    """(level, XP into that level) without a cap, by exact integer bisection.
+
+    A flat curve can reach very high levels, so this must not walk every level.
+    """
+    base, linear, quadratic = (int(curve[key]) for key in ("base", "linear", "quadratic"))
+
+    def cumulative(level: int) -> int:
+        n = level - 1
+        return base * n + linear * n * level // 2 + quadratic * n * level * (2 * n + 1) // 6
+
+    low, high = 1, 2
+    while cumulative(high) <= total_xp:
+        low, high = high, high * 2
+    while high - low > 1:
+        middle = (low + high) // 2
+        if cumulative(middle) <= total_xp:
+            low = middle
+        else:
+            high = middle
+    return low, total_xp - cumulative(low)
+
+
 def level_for_xp(total_xp: int, curve: Mapping[str, Any] | None = None) -> tuple[int, int, int]:
     if total_xp < 0:
         raise ValueError("total_xp must be non-negative")
     curve = curve or DEFAULT_CONFIG["levelCurve"]
+    if curve.get("unlimited") is True:
+        level, remaining = _unlimited_level(int(total_xp), curve)
+        return level, remaining, xp_to_next(level, curve)
     max_level = int(curve.get("maxLevel", 100))
     level = 1
     remaining = int(total_xp)
@@ -485,6 +512,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     curve["linear"] = _positive_int(curve.get("linear", 20), "levelCurve.linear", minimum=0)
     curve["quadratic"] = _positive_int(curve.get("quadratic", 2), "levelCurve.quadratic", minimum=0)
     curve["maxLevel"] = _positive_int(curve.get("maxLevel", 100), "levelCurve.maxLevel", maximum=1000)
+    # Optional since 0.8.0. Absent means "capped at maxLevel", as before. maxLevel
+    # stays stored next to it, so an older version still reads this configuration.
+    if type(curve.get("unlimited", False)) is not bool:
+        raise ValueError("levelCurve.unlimited must be a boolean")
     config["levelCurve"] = curve
 
     sources = dict(config.get("xpSources") or {})
@@ -643,7 +674,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         if trigger_type not in {"level", "achievement", "xp"}:
             raise ValueError(f"reward {reward_id} has an unsupported trigger")
         if trigger_type == "level":
-            trigger["level"] = _positive_int(trigger.get("level"), f"reward {reward_id} level", maximum=curve["maxLevel"])
+            trigger["level"] = _positive_int(trigger.get("level"), f"reward {reward_id} level",
+                                             maximum=1_000_000 if curve.get("unlimited") else curve["maxLevel"])
         elif trigger_type == "xp":
             trigger["xp"] = _positive_int(trigger.get("xp"), f"reward {reward_id} xp")
         else:
@@ -780,6 +812,7 @@ class ProgressionSkill:
         return {
             "version": self.manifest.version,
             "maxLevel": config["levelCurve"]["maxLevel"],
+            "unlimitedLevels": config["levelCurve"].get("unlimited", False),
             "xpSourceCount": sum(1 for source in config["xpSources"].values() if source.get("enabled")),
             "achievementCount": sum(1 for achievement in config["achievements"] if achievement.get("enabled")),
             "rewardCount": sum(1 for reward in config["rewards"] if reward.get("enabled")),
