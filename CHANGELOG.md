@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 — Hidden achievements leave the public catalogue (owner wish 2026-12-29)
+
+- `progression.catalog-setup.v1` and `progression.appreciation-setup.v1` no longer contain hidden achievements. The Host adds them to the guild's configuration privately.
+- Existing guild configurations keep every achievement, unlock, counter and XP value. No migration, no contract change; going back to 0.8.0 is safe.
+
 ## 0.8.0 — Levels without a cap (owner wish 2026-12-23)
 
 - Optional `levelCurve.unlimited` (boolean, "No maximum level" in the Management UI). `true` lets members level up forever; the curve formula is unchanged. Absent or `false` keeps the `maxLevel` cap, so existing servers do not change on update.
@@ -19,7 +24,7 @@
 ## 0.6.0 — Extended achievement catalogue (owner wish 2026-12-17)
 
 - New trusted Host-only `progression.catalog-setup.v1` (`{"catalog": "gamerhq-extended-v1"}`): adds the missing extended achievements once. Existing IDs, owner edits, disabled entries and earned history stay untouched; idempotent; rejects any actor.
-- Catalogue: Party Starter, Squad Goals, Event Legend, Host Legend, Voice Legend, Chatterbox, Collector; hidden Night Owl, Early Bird, Leet Timing, Blaze It, Marathon, Hello? Anyone?; repeatable hidden holidays (New Year, Christmas, Halloween, Easter); special GamerHQ Legend.
+- Catalogue: Party Starter, Squad Goals, Event Legend, Host Legend, Voice Legend, Chatterbox, Collector; hidden ones; special GamerHQ Legend.
 - `external_signal` conditions accept an optional `threshold` (non-repeatable only). The Skill counts unique deduplicated signals per member in `signalCounts`, only for signals a configured achievement listens to.
 - New `collection_complete` condition (non-repeatable, optional `exclude` list): unlocks when every other enabled, non-collection achievement is owned. GamerHQ Legend excluded the paid Server Booster (changed in 0.6.1).
 - New `chatMessages` metric, counted from credited chat activity.

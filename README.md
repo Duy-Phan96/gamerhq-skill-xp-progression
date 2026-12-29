@@ -4,7 +4,7 @@ A portable GamerHQ Skill for configurable XP, levels, achievements and rewards.
 
 **Skill ID:** `progression`  
 **Package:** `gamerhq-skill-xp-progression`  
-**Version:** `0.8.0` (optional levels without a cap)
+**Version:** `0.8.1` (hidden achievements are no longer part of the public catalogue)
 
 **Runtime API:** `1`
 
@@ -39,15 +39,15 @@ achievements are added once; nothing existing is changed.
 | party-starter, squad-goals, event-legend, host-legend | standard | `eventsHosted` 1/50, `lfgParticipations` 25/50 |
 | voice-legend, chatterbox | standard | `voiceMinutes` 30000, `chatMessages` 1000 |
 | collector | standard | signal `profile/games_collected_10` |
-| night-owl, early-bird | hidden | signals `fun/night_owl`, `fun/early_bird`, threshold 100 |
-| leet-timing, blaze-it | hidden | signals `fun/leet_timing`, `fun/blaze_it`, threshold 10 |
-| marathon, hello-anyone | hidden | signals `fun/voice_marathon` (1), `fun/alone_voice_hour` (24) |
-| happy-new-year, merry-christmas, spooky-season, easter-egg | hidden, repeatable | signals `fun/new_year`, `fun/christmas`, `fun/halloween`, `fun/easter` |
 | gamerhq-legend | special | `collection_complete`, every other enabled achievement (Server Booster included since 0.6.1) |
 
-The Host decides when a signal happened (local time, voice presence) and
-sends one deduplicated signal per day, night, event or year. The Skill
-only counts unique signals and unlocks.
+Hidden achievements are not listed here or in the code (since 0.8.1),
+because this repository is public. The Host adds them to the guild's
+configuration with `collectionKind: "hidden"`. Never put their names or
+conditions into code, tests, docs, issues, pull requests or commit messages.
+
+The Host decides when a signal happened and sends one deduplicated signal
+for it. The Skill only counts unique signals and unlocks.
 
 ## Private XP history (0.5.0)
 
