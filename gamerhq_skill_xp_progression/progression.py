@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.8.0"
+SKILL_VERSION = "0.8.1"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -347,7 +347,6 @@ APPRECIATION_ACHIEVEMENTS = (
     _appreciation_achievement("community-hero", "Community Hero", "🦸", "Be thanked by 25 different members.", "thanksDistinctGivers", 25),
     _appreciation_achievement("grateful-gamer", "Grateful Gamer", "🙏", "Say thanks 10 times.", "thanksGiven", 10),
     _appreciation_achievement("social-butterfly", "Social Butterfly", "🦋", "Thank 25 different members.", "thanksDistinctRecipients", 25),
-    _appreciation_achievement("unsung-hero", "Unsung Hero", "🕯️", "Be thanked by 50 different members.", "thanksDistinctGivers", 50, kind="hidden"),
 )
 
 
@@ -369,14 +368,13 @@ def _signal(signal, threshold=1, provider="fun"):
     return condition
 
 
-HIDDEN_XP = 25
 LEGEND_ID = "gamerhq-legend"
 
-# Owner wish 2026-12-17: more standard goals, funny hidden achievements,
-# yearly holidays and one GamerHQ Legend for the whole collection (hidden
-# included). The Host observes times/voice and sends bounded, deduplicated
-# signals; the Skill only counts and unlocks. Added once per guild by the
-# trusted catalogue setup contract, never by default.
+# Owner wish 2026-12-17: more standard goals and one GamerHQ Legend for the
+# whole collection (hidden included). Added once per guild by the trusted
+# catalogue setup contract, never by default.
+# Hidden achievements are never listed here: this repository is public. The
+# Host stores them per guild through the Management configuration.
 EXTENDED_ACHIEVEMENTS = (
     _catalog_achievement("party-starter", "Party Starter", "🎉", "Host your first completed event.", 50,
                          _metric("eventsHosted", 1), category="events"),
@@ -392,26 +390,6 @@ EXTENDED_ACHIEVEMENTS = (
                          _metric("chatMessages", 1000), category="community"),
     _catalog_achievement("collector", "Collector", "🎮", "Add 10 games to your GamerHQ profile.", 50,
                          _signal("games_collected_10", provider="profile")),
-    _catalog_achievement("night-owl", "Night Owl", "🦉", "Spend an hour in voice between 2 and 5 AM on 100 nights.",
-                         HIDDEN_XP, _signal("night_owl", 100), kind="hidden", category="voice"),
-    _catalog_achievement("early-bird", "Early Bird", "🐦", "Attend 100 events that start between 5 and 8 AM.",
-                         HIDDEN_XP, _signal("early_bird", 100), kind="hidden", category="events"),
-    _catalog_achievement("leet-timing", "Leet Timing", "🕐", "Send a message at 13:37 on 10 different days.",
-                         HIDDEN_XP, _signal("leet_timing", 10), kind="hidden", category="community"),
-    _catalog_achievement("blaze-it", "Blaze It", "🌿", "Send a message at 4:20 on 10 different days.",
-                         HIDDEN_XP, _signal("blaze_it", 10), kind="hidden", category="community"),
-    _catalog_achievement("marathon", "Marathon", "🏃", "Stay in voice for 24 hours straight.",
-                         HIDDEN_XP, _signal("voice_marathon"), kind="hidden", category="voice"),
-    _catalog_achievement("hello-anyone", "Hello? Anyone?", "📢", "Wait alone in voice for 24 hours in total.",
-                         HIDDEN_XP, _signal("alone_voice_hour", 24), kind="hidden", category="voice"),
-    _catalog_achievement("happy-new-year", "Happy New Year", "🎆", "Be in voice when the new year starts.",
-                         HIDDEN_XP, _signal("new_year"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("merry-christmas", "Merry Christmas", "🎄", "Hang out on the server at Christmas.",
-                         HIDDEN_XP, _signal("christmas"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("spooky-season", "Spooky Season", "🎃", "Hang out on the server on Halloween.",
-                         HIDDEN_XP, _signal("halloween"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("easter-egg", "Easter Egg", "🐣", "Hang out on the server at Easter.",
-                         HIDDEN_XP, _signal("easter"), kind="hidden", category="community", repeatable=True),
     # Owner 2026-12-17: Server Booster counts too (one boost is enough).
     _catalog_achievement(LEGEND_ID, "GamerHQ Legend", "🏅", "Unlock every other achievement, hidden ones included.",
                          1000, {"type": "collection_complete", "exclude": []}, kind="special"),

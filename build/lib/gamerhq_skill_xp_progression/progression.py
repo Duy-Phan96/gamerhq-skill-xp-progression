@@ -26,7 +26,7 @@ from skill_runtime.contracts.manifest import SkillManagementApis, SkillManifest
 
 
 SKILL_ID = "progression"
-SKILL_VERSION = "0.6.0"
+SKILL_VERSION = "0.8.1"
 RUNTIME_API_VERSION = "1"
 MAX_REPEAT_AWARDS_PER_CALL = 100
 MAX_ROLE_GRANTS_PER_CALL = 10
@@ -40,12 +40,17 @@ MEMBER_KEY_PREFIX = "member.v1:"
 ACHIEVEMENT_UNLOCK_KEY_PREFIX = "achievement-unlocks.v1:"
 XP_HISTORY_KEY_PREFIX = "xp-history.v1:"
 XP_HISTORY_LIMIT = 10
+# 0.7.0 (owner wish 2026-12-17): the member sees every XP award, page by page.
+# One key per member and UTC day keeps each value far below the 64 KiB limit.
+XP_JOURNAL_KEY_PREFIX = "xp-journal.v1:"
+XP_JOURNAL_DAY_LIMIT = 600
+XP_HISTORY_PAGE_SIZE = 10
 # Only stable categories are projected; custom configuration keys can contain
 # arbitrary strings and are deliberately represented by the neutral "other".
 XP_HISTORY_SOURCES = (
     "voice", "chat", "lfgParticipation", "eventHost", "communityEvent",
     "tournamentParticipation", "tournamentWin", "sayThanks", "other",
-    "achievement", "reward",
+    "achievement", "reward", "dailies",
 )
 
 STATUS_API = "progression.status.v1"
@@ -145,6 +150,7 @@ PROGRESSION_MANAGEMENT_UI = ManagementUiSchema(
                 ManagementField("linearGrowth", "Linear growth", "integer", "levelCurve.linear", minimum=0),
                 ManagementField("quadraticGrowth", "Quadratic growth", "integer", "levelCurve.quadratic", minimum=0),
                 ManagementField("maxLevel", "Maximum level", "integer", "levelCurve.maxLevel", minimum=1, maximum=1000),
+                ManagementField("unlimitedLevels", "No maximum level", "boolean", "levelCurve.unlimited"),
             ),
         ),
         ManagementSection(
@@ -341,7 +347,6 @@ APPRECIATION_ACHIEVEMENTS = (
     _appreciation_achievement("community-hero", "Community Hero", "🦸", "Be thanked by 25 different members.", "thanksDistinctGivers", 25),
     _appreciation_achievement("grateful-gamer", "Grateful Gamer", "🙏", "Say thanks 10 times.", "thanksGiven", 10),
     _appreciation_achievement("social-butterfly", "Social Butterfly", "🦋", "Thank 25 different members.", "thanksDistinctRecipients", 25),
-    _appreciation_achievement("unsung-hero", "Unsung Hero", "🕯️", "Be thanked by 50 different members.", "thanksDistinctGivers", 50, kind="hidden"),
 )
 
 
@@ -363,14 +368,13 @@ def _signal(signal, threshold=1, provider="fun"):
     return condition
 
 
-HIDDEN_XP = 25
 LEGEND_ID = "gamerhq-legend"
 
-# Owner wish 2026-12-17: more standard goals, funny hidden achievements,
-# yearly holidays and one GamerHQ Legend for the whole collection (hidden
-# included). The Host observes times/voice and sends bounded, deduplicated
-# signals; the Skill only counts and unlocks. Added once per guild by the
-# trusted catalogue setup contract, never by default.
+# Owner wish 2026-12-17: more standard goals and one GamerHQ Legend for the
+# whole collection (hidden included). Added once per guild by the trusted
+# catalogue setup contract, never by default.
+# Hidden achievements are never listed here: this repository is public. The
+# Host stores them per guild through the Management configuration.
 EXTENDED_ACHIEVEMENTS = (
     _catalog_achievement("party-starter", "Party Starter", "🎉", "Host your first completed event.", 50,
                          _metric("eventsHosted", 1), category="events"),
@@ -386,29 +390,9 @@ EXTENDED_ACHIEVEMENTS = (
                          _metric("chatMessages", 1000), category="community"),
     _catalog_achievement("collector", "Collector", "🎮", "Add 10 games to your GamerHQ profile.", 50,
                          _signal("games_collected_10", provider="profile")),
-    _catalog_achievement("night-owl", "Night Owl", "🦉", "Spend an hour in voice between 2 and 5 AM on 100 nights.",
-                         HIDDEN_XP, _signal("night_owl", 100), kind="hidden", category="voice"),
-    _catalog_achievement("early-bird", "Early Bird", "🐦", "Attend 100 events that start between 5 and 8 AM.",
-                         HIDDEN_XP, _signal("early_bird", 100), kind="hidden", category="events"),
-    _catalog_achievement("leet-timing", "Leet Timing", "🕐", "Send a message at 13:37 on 10 different days.",
-                         HIDDEN_XP, _signal("leet_timing", 10), kind="hidden", category="community"),
-    _catalog_achievement("blaze-it", "Blaze It", "🌿", "Send a message at 4:20 on 10 different days.",
-                         HIDDEN_XP, _signal("blaze_it", 10), kind="hidden", category="community"),
-    _catalog_achievement("marathon", "Marathon", "🏃", "Stay in voice for 24 hours straight.",
-                         HIDDEN_XP, _signal("voice_marathon"), kind="hidden", category="voice"),
-    _catalog_achievement("hello-anyone", "Hello? Anyone?", "📢", "Wait alone in voice for 24 hours in total.",
-                         HIDDEN_XP, _signal("alone_voice_hour", 24), kind="hidden", category="voice"),
-    _catalog_achievement("happy-new-year", "Happy New Year", "🎆", "Be in voice when the new year starts.",
-                         HIDDEN_XP, _signal("new_year"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("merry-christmas", "Merry Christmas", "🎄", "Hang out on the server at Christmas.",
-                         HIDDEN_XP, _signal("christmas"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("spooky-season", "Spooky Season", "🎃", "Hang out on the server on Halloween.",
-                         HIDDEN_XP, _signal("halloween"), kind="hidden", category="community", repeatable=True),
-    _catalog_achievement("easter-egg", "Easter Egg", "🐣", "Hang out on the server at Easter.",
-                         HIDDEN_XP, _signal("easter"), kind="hidden", category="community", repeatable=True),
-    # Boosting costs money, so it never gates the Legend.
+    # Owner 2026-12-17: Server Booster counts too (one boost is enough).
     _catalog_achievement(LEGEND_ID, "GamerHQ Legend", "🏅", "Unlock every other achievement, hidden ones included.",
-                         1000, {"type": "collection_complete", "exclude": ["server-booster"]}, kind="special"),
+                         1000, {"type": "collection_complete", "exclude": []}, kind="special"),
 )
 
 
@@ -429,10 +413,36 @@ def cumulative_xp_for_level(level: int, curve: Mapping[str, Any] | None = None) 
     return sum(xp_to_next(current, curve) for current in range(1, level))
 
 
+def _unlimited_level(total_xp: int, curve: Mapping[str, Any]) -> tuple[int, int]:
+    """(level, XP into that level) without a cap, by exact integer bisection.
+
+    A flat curve can reach very high levels, so this must not walk every level.
+    """
+    base, linear, quadratic = (int(curve[key]) for key in ("base", "linear", "quadratic"))
+
+    def cumulative(level: int) -> int:
+        n = level - 1
+        return base * n + linear * n * level // 2 + quadratic * n * level * (2 * n + 1) // 6
+
+    low, high = 1, 2
+    while cumulative(high) <= total_xp:
+        low, high = high, high * 2
+    while high - low > 1:
+        middle = (low + high) // 2
+        if cumulative(middle) <= total_xp:
+            low = middle
+        else:
+            high = middle
+    return low, total_xp - cumulative(low)
+
+
 def level_for_xp(total_xp: int, curve: Mapping[str, Any] | None = None) -> tuple[int, int, int]:
     if total_xp < 0:
         raise ValueError("total_xp must be non-negative")
     curve = curve or DEFAULT_CONFIG["levelCurve"]
+    if curve.get("unlimited") is True:
+        level, remaining = _unlimited_level(int(total_xp), curve)
+        return level, remaining, xp_to_next(level, curve)
     max_level = int(curve.get("maxLevel", 100))
     level = 1
     remaining = int(total_xp)
@@ -480,6 +490,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     curve["linear"] = _positive_int(curve.get("linear", 20), "levelCurve.linear", minimum=0)
     curve["quadratic"] = _positive_int(curve.get("quadratic", 2), "levelCurve.quadratic", minimum=0)
     curve["maxLevel"] = _positive_int(curve.get("maxLevel", 100), "levelCurve.maxLevel", maximum=1000)
+    # Optional since 0.8.0. Absent means "capped at maxLevel", as before. maxLevel
+    # stays stored next to it, so an older version still reads this configuration.
+    if type(curve.get("unlimited", False)) is not bool:
+        raise ValueError("levelCurve.unlimited must be a boolean")
     config["levelCurve"] = curve
 
     sources = dict(config.get("xpSources") or {})
@@ -638,7 +652,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         if trigger_type not in {"level", "achievement", "xp"}:
             raise ValueError(f"reward {reward_id} has an unsupported trigger")
         if trigger_type == "level":
-            trigger["level"] = _positive_int(trigger.get("level"), f"reward {reward_id} level", maximum=curve["maxLevel"])
+            trigger["level"] = _positive_int(trigger.get("level"), f"reward {reward_id} level",
+                                             maximum=1_000_000 if curve.get("unlimited") else curve["maxLevel"])
         elif trigger_type == "xp":
             trigger["xp"] = _positive_int(trigger.get("xp"), f"reward {reward_id} xp")
         else:
@@ -775,6 +790,7 @@ class ProgressionSkill:
         return {
             "version": self.manifest.version,
             "maxLevel": config["levelCurve"]["maxLevel"],
+            "unlimitedLevels": config["levelCurve"].get("unlimited", False),
             "xpSourceCount": sum(1 for source in config["xpSources"].values() if source.get("enabled")),
             "achievementCount": sum(1 for achievement in config["achievements"] if achievement.get("enabled")),
             "rewardCount": sum(1 for reward in config["rewards"] if reward.get("enabled")),
@@ -882,24 +898,73 @@ class ProgressionSkill:
         }
 
     @staticmethod
-    def _history_entries(raw):
+    def _history_entries(raw, limit=XP_HISTORY_LIMIT):
         """Project only the bounded, privacy-safe journal fields."""
         if not isinstance(raw, list):
             return []
         return [
             {"source": row["source"], "xp": row["xp"], "awardedAt": row["awardedAt"]}
-            for row in raw[:XP_HISTORY_LIMIT]
+            for row in raw[:limit]
             if isinstance(row, Mapping)
             and row.get("source") in XP_HISTORY_SOURCES
             and type(row.get("xp")) is int and row["xp"] > 0
             and type(row.get("awardedAt")) is int and row["awardedAt"] > 0
         ]
 
+    @staticmethod
+    def _journal_day(awarded_at):
+        return time.strftime("%Y%m%d", time.gmtime(awarded_at))
+
+    async def _journal_keys(self, ctx, actor):
+        """All day keys of one member, newest first (bounded pages of 1000)."""
+        prefix = f"{XP_JOURNAL_KEY_PREFIX}{actor}:"
+        keys, cursor = [], ""
+        while True:
+            page = await ctx.storage.list_keys(prefix=prefix, after=cursor, limit=1000)
+            keys.extend(key for key in page if key.startswith(prefix) and len(key) == len(prefix) + 8)
+            if len(page) < 1000:
+                break
+            cursor = page[-1]
+        return sorted(keys, reverse=True)
+
+    async def _full_history_page(self, ctx, actor, page):
+        """Every recorded award, newest first; page 0 is the newest page."""
+        start = page * XP_HISTORY_PAGE_SIZE
+        wanted = start + XP_HISTORY_PAGE_SIZE + 1
+        entries = []
+        oldest = None
+        for key in await self._journal_keys(ctx, actor):
+            day = self._history_entries(await ctx.storage.get(key), XP_JOURNAL_DAY_LIMIT)
+            if day:
+                oldest = day[-1]["awardedAt"]
+            entries.extend(day)
+            if len(entries) >= wanted:
+                break
+        else:
+            # Awards from before 0.7.0 exist only in the latest-10 list. Entries
+            # journaled since then are skipped by time, so nothing is doubled.
+            legacy = self._history_entries(await ctx.storage.get(XP_HISTORY_KEY_PREFIX + str(actor)))
+            entries.extend(row for row in legacy if oldest is None or row["awardedAt"] < oldest)
+        return {
+            "entries": entries[start:start + XP_HISTORY_PAGE_SIZE],
+            "page": page,
+            "hasMore": len(entries) > start + XP_HISTORY_PAGE_SIZE,
+        }
+
     async def xp_history(self, ctx, payload) -> Mapping[str, Any]:
-        """Self-only, guild-scoped read; no member selector or public metadata."""
+        """Self-only, guild-scoped read; no member selector or public metadata.
+
+        ``{}`` returns the latest ten awards (0.5.0 behaviour). ``{"page": n}``
+        (0.7.0+) pages through every recorded award, ten per page.
+        """
         actor = await self._current_actor(ctx)
-        if not isinstance(payload, Mapping) or payload:
-            raise ValueError("XP history does not accept any parameters.")
+        if not isinstance(payload, Mapping) or (payload and set(payload) != {"page"}):
+            raise ValueError("XP history accepts only an optional page number.")
+        if payload:
+            page = payload["page"]
+            if type(page) is not int or not 0 <= page <= 100000:
+                raise ValueError("XP history page must be a non-negative whole number.")
+            return await self._full_history_page(ctx, actor, page)
         stored = await ctx.storage.get(XP_HISTORY_KEY_PREFIX + str(actor))
         return {"entries": self._history_entries(stored)}
 
@@ -1124,6 +1189,10 @@ class ProgressionSkill:
             ]
             checks[history_key] = raw_history
             writes[history_key] = (newest + self._history_entries(raw_history))[:XP_HISTORY_LIMIT]
+            journal_key = f"{XP_JOURNAL_KEY_PREFIX}{member_id}:{self._journal_day(awarded_at)}"
+            raw_journal = await ctx.storage.get(journal_key)
+            checks[journal_key] = raw_journal
+            writes[journal_key] = (newest + self._history_entries(raw_journal, XP_JOURNAL_DAY_LIMIT))[:XP_JOURNAL_DAY_LIMIT]
         if not await ctx.storage.transact(checks=checks, writes=writes):
             raise ManagementConflictError("Progression state changed. Retry the same observation.")
 
@@ -1389,9 +1458,15 @@ class ProgressionSkill:
             raise ManagementConflictError("Progression configuration changed. Reopen configuration and review again.")
         known = {item["id"] for item in current["achievements"]}
         missing = [deepcopy(item) for item in EXTENDED_ACHIEVEMENTS if item["id"] not in known]
-        if not missing:
+        # 0.6.0 shipped the Legend without Server Booster; move only that exact default.
+        legacy = [item for item in current["achievements"] if item["id"] == LEGEND_ID
+                  and (item.get("condition") or {}).get("exclude") == ["server-booster"]]
+        if not missing and not legacy:
             return {"added": (), "revision": current["revision"]}
         config = deepcopy(current)
+        for item in config["achievements"]:
+            if legacy and item["id"] == LEGEND_ID:
+                item["condition"] = {"type": "collection_complete", "exclude": []}
         config["achievements"].extend(missing)
         config = validate_config(config)
         config["revision"] = int(current["revision"]) + 1

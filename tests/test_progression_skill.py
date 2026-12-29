@@ -1849,12 +1849,17 @@ class AppreciationSetupAndAchievementTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_collection_shows_appreciation_category_and_hides_hidden(self):
         await self.skill.appreciation_setup(self.ctx, {"enabled": True, "epoch": self.epoch})
+        config = deepcopy(self.storage.data["config.v1"])
+        config["achievements"].append({"id": "quiet-sample", "name": "Quiet Sample", "xp": 0,
+            "collectionKind": "hidden", "collectionCategory": "appreciation",
+            "condition": {"type": "metric_at_least", "metric": "thanksDistinctGivers", "threshold": 7}})
+        self.storage.data["config.v1"] = validate_config(config)
         ctx = SimpleNamespace(storage=self.storage, guild_id=123, actor_id=100, discord=FakeDiscord(),
                               audit=FakeAudit())
         page = await self.skill.achievement_collection(ctx, {"category": "appreciation", "pageSize": 25})
         names = [row["name"] for row in page["entries"]]
         self.assertIn("Thank You", names)
-        self.assertNotIn("Unsung Hero", names)
+        self.assertNotIn("Quiet Sample", names)
         self.assertEqual(page["hiddenLockedCount"], 1)
 
 class XpHistoryTests(unittest.IsolatedAsyncioTestCase):
@@ -2046,7 +2051,27 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.skill.enable(self.ctx)
 
     async def setup_catalog(self):
-        return await self.skill.catalog_setup(self.ctx, {"catalog": "gamerhq-extended-v1"})
+        """Public catalogue plus made-up hidden samples, as a Host stores them."""
+        result = await self.skill.catalog_setup(self.ctx, {"catalog": "gamerhq-extended-v1"})
+        config = deepcopy(self.storage.data["config.v1"])
+        known = {item["id"] for item in config["achievements"]}
+        for ident, name, extra, repeatable in (
+            ("sample-ten", "Sample Ten", {"threshold": 10}, False),
+            ("sample-once", "Sample Once", {}, False),
+            ("sample-yearly", "Sample Yearly", {}, True),
+        ):
+            if ident not in known:
+                config["achievements"].append({"id": ident, "name": name, "xp": 25, "enabled": True,
+                    "repeatable": repeatable, "collectionKind": "hidden",
+                    "condition": {"type": "external_signal", "provider": "fun",
+                                  "signal": ident.replace("-", "_"), **extra}})
+        self.storage.data["config.v1"] = validate_config(config)
+        return result
+
+    def test_public_catalogues_contain_no_hidden_achievement(self):
+        from gamerhq_skill_xp_progression.progression import APPRECIATION_ACHIEVEMENTS
+        for item in (*self.catalog, *APPRECIATION_ACHIEVEMENTS):
+            self.assertNotEqual(item.get("collectionKind"), "hidden")
 
     async def signal(self, signal, key, provider="fun", member=7):
         return await self.skill.record_signal(self.ctx, {"memberId": member, "provider": provider,
@@ -2058,14 +2083,14 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_setup_is_idempotent_trusted_and_keeps_owner_edits(self):
         config = self.storage.data.get("config.v1") or validate_config(DEFAULT_CONFIG)
         config = deepcopy(config)
-        config["achievements"].append({"id": "night-owl", "name": "Owner Owl", "xp": 3,
-            "condition": {"type": "external_signal", "provider": "fun", "signal": "night_owl"}})
+        config["achievements"].append({"id": "collector", "name": "Owner Collector", "xp": 3,
+            "condition": {"type": "external_signal", "provider": "profile", "signal": "games_collected_10"}})
         self.storage.data["config.v1"] = validate_config(config)
         first = await self.setup_catalog()
-        self.assertNotIn("night-owl", first["added"])
+        self.assertNotIn("collector", first["added"])
         self.assertEqual(len(first["added"]), len(self.catalog) - 1)
         names = {item["id"]: item["name"] for item in self.storage.data["config.v1"]["achievements"]}
-        self.assertEqual(names["night-owl"], "Owner Owl")
+        self.assertEqual(names["collector"], "Owner Collector")
         second = await self.setup_catalog()
         self.assertEqual(second["added"], ())
         self.assertEqual(second["revision"], first["revision"])
@@ -2078,15 +2103,15 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_signal_threshold_counts_unique_signals_only(self):
         await self.setup_catalog()
         for day in range(9):
-            result = await self.signal("leet_timing", f"leet:{day}")
+            result = await self.signal("sample_ten", f"ten:{day}")
             self.assertEqual(result["unlockedAchievements"], ())
-        duplicate = await self.signal("leet_timing", "leet:8")
+        duplicate = await self.signal("sample_ten", "ten:8")
         self.assertEqual(duplicate["reason"], "duplicate")
-        result = await self.signal("leet_timing", "leet:9")
+        result = await self.signal("sample_ten", "ten:9")
         self.assertEqual([(a["id"], a["kind"], a["xp"]) for a in result["unlockedAchievements"]],
-                         [("leet-timing", "hidden", 25)])
-        self.assertEqual(self.state()["signalCounts"]["fun:leet_timing"], 10)
-        again = await self.signal("leet_timing", "leet:10")
+                         [("sample-ten", "hidden", 25)])
+        self.assertEqual(self.state()["signalCounts"]["fun:sample_ten"], 10)
+        again = await self.signal("sample_ten", "ten:10")
         self.assertEqual(again["unlockedAchievements"], ())
 
     async def test_unknown_signals_do_not_grow_member_state(self):
@@ -2094,10 +2119,10 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.signal("not_configured", "x:1")
         self.assertEqual(self.state().get("signalCounts", {}), {})
 
-    async def test_repeatable_holiday_counts_each_year(self):
+    async def test_repeatable_hidden_counts_each_year(self):
         await self.setup_catalog()
-        first = await self.signal("christmas", "christmas:2026")
-        second = await self.signal("christmas", "christmas:2027")
+        first = await self.signal("sample_yearly", "yearly:2026")
+        second = await self.signal("sample_yearly", "yearly:2027")
         self.assertEqual(first["unlockedAchievements"][0]["totalOccurrences"], 1)
         self.assertEqual(second["unlockedAchievements"][0]["totalOccurrences"], 2)
 
@@ -2106,7 +2131,7 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
         config = deepcopy(self.storage.data["config.v1"])
         config["announcements"].update({"enabled": True, "channelId": 55, "levelUp": False})
         self.storage.data["config.v1"] = config
-        await self.signal("voice_marathon", "marathon:1")
+        await self.signal("sample_once", "once:1")
         self.assertEqual(self.discord.sent, [])
         await self.signal("games_collected_10", "games:7", provider="profile")
         self.assertEqual(len(self.discord.sent), 1)
@@ -2126,25 +2151,25 @@ class ExtendedCatalogTests(unittest.IsolatedAsyncioTestCase):
         required = ProgressionSkill._collection_requirements(config, legend)
         self.assertIn("server-booster", required)
         self.assertNotIn("gamerhq-legend", required)
-        self.assertIn("night-owl", required)
-        others = sorted(required - {"marathon"})
+        self.assertIn("sample-ten", required)
+        others = sorted(required - {"sample-once"})
         self.storage.data["member.v1:7"] = {"totalXp": 0, "achievements": others,
                                              "achievementCounts": {i: 1 for i in others}}
         view = await self.skill.achievement_collection(SimpleNamespace(**{**vars(self.ctx), "actor_id": 7}),
                                                        {"filter": "special"})
         row = next(r for r in view["entries"] if r["name"] == "GamerHQ Legend")
         self.assertEqual(row["progress"], {"current": len(required) - 1, "target": len(required)})
-        result = await self.signal("voice_marathon", "marathon:1")
-        self.assertEqual([a["id"] for a in result["unlockedAchievements"]], ["marathon", "gamerhq-legend"])
+        result = await self.signal("sample_once", "once:1")
+        self.assertEqual([a["id"] for a in result["unlockedAchievements"]], ["sample-once", "gamerhq-legend"])
         self.assertEqual(result["unlockedAchievements"][1]["xp"], 1000)
 
     async def test_hidden_threshold_progress_stays_redacted_and_standard_progress_shows(self):
         await self.setup_catalog()
-        await self.signal("night_owl", "owl:1")
+        await self.signal("sample_ten", "ten:1")
         view = await self.skill.achievement_collection(SimpleNamespace(**{**vars(self.ctx), "actor_id": 7}),
                                                        {"pageSize": 25})
-        self.assertNotIn("Night Owl", {row["name"] for row in view["entries"]})
-        self.assertGreaterEqual(view["hiddenLockedCount"], 10)
+        self.assertNotIn("Sample Ten", {row["name"] for row in view["entries"]})
+        self.assertGreaterEqual(view["hiddenLockedCount"], 3)
 
     def test_validation_rejects_bad_signal_and_collection_shapes(self):
         base = deepcopy(DEFAULT_CONFIG)
